@@ -23,6 +23,7 @@ import {
   harnessTargetCovers,
   clipText,
   localIsoDay,
+  standing,
   type SimAuditOptions,
   type SimAuditReport,
   type SimCallerContext,
@@ -48,6 +49,7 @@ const CHUNK = 400;
 const INSPECT_LINES = 200;
 const MAX_FORK_HOPS = 16;
 const AUDIT_MARKER = "[SIM-AUDIT]";
+const OPEN_PREDICTIONS_SHOWN = 10;
 
 const SKIP_USER_PREFIXES = [
   "<task-notification>",
@@ -1628,10 +1630,25 @@ function buildReport(input: ReportInput): SimAuditReport {
     }
   }
   out.push("");
-  out.push("== 7. Recently Changed Live Rules With Open Predictions (last 10) ==");
-  for (const attempt of [...open].sort((a, b) => b.round.localeCompare(a.round)).slice(0, 10)) {
+  // Rules nobody has observed yet, oldest first: they are the ones a later audit must not lose sight of.
+  const openByNeed = open.toSorted(
+    (a, b) =>
+      Number(standing(a).length > 0) - Number(standing(b).length > 0) ||
+      a.round.localeCompare(b.round) ||
+      a.id.localeCompare(b.id, undefined, { numeric: true }),
+  );
+  const openShown = openByNeed.slice(0, input.options.limit ?? OPEN_PREDICTIONS_SHOWN);
+  out.push(
+    `== 7. Live Rules With Open Predictions (${open.length}; never observed first, then oldest) ==`,
+  );
+  for (const attempt of openShown) {
     out.push(
       `  ${attempt.id} (${problemOf(attempt.id)}, ${attempt.round}) ${attempt.files[0] ?? ""}, open: ${attempt.pending.join(", ") || "none"}`,
+    );
+  }
+  if (openShown.length < open.length) {
+    out.push(
+      `  … ${open.length - openShown.length} more; list them all with audit limit=${Math.min(open.length, SIM_MAX_INSPECT_LINES)}`,
     );
   }
   if (advisorEscalation) {

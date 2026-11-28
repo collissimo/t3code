@@ -759,6 +759,65 @@ describe("SimAuditService", () => {
     }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
   });
 
+  it.effect("lists never-observed open predictions oldest first and reaches all of them", () => {
+    const sb = sandbox();
+    return Effect.gen(function* () {
+      const sim = yield* SimService;
+      const writer = { sessionId: "t3:thread-backfill", model: "claude-opus-5-5" };
+      yield* sim.read(writer, { action: "index" });
+      for (let day = 1; day <= 12; day += 1) {
+        yield* sim.write(writer, {
+          action: "attempt",
+          input: {
+            new: `Agents forget rule number ${day} again`,
+            action: "add",
+            what: `Rule ${day}`,
+            why: "It kept happening",
+            anchor: RULE,
+            depends_on: ["model"],
+            predicted: [`forgot-rule-${day}`],
+            files: ["~/.claude/AGENTS.md"],
+            policy: "claude-opus-5-5",
+            domain: "global",
+            backfilled: true,
+            round: `2026-10-${String(day).padStart(2, "0")}`,
+          },
+        });
+      }
+      // The oldest rule already has an outcome, so it no longer needs a look first.
+      yield* sim.write(
+        { sessionId: "t3:thread-grader", model: "claude-opus-5-5" },
+        {
+          action: "observe",
+          input: {
+            attempt: "A1",
+            target: "forgot-rule-1",
+            result: "inconclusive",
+            evidence: "Not enough sessions yet",
+            source: "log",
+          },
+        },
+      );
+      const audit = yield* SimAuditService;
+      const section = (text: string) =>
+        text.slice(text.indexOf("== 7.")).split("\n\n")[0]!.split("\n");
+      const shown = section(
+        (yield* audit.audit(auditor, { since: "2026-11-01", includeClaudeLogs: false })).text,
+      );
+      expect(shown.slice(1, 3)).toEqual([
+        "  A2 (P2, 2026-10-02) ~/.claude/AGENTS.md, open: forgot-rule-2",
+        "  A3 (P3, 2026-10-03) ~/.claude/AGENTS.md, open: forgot-rule-3",
+      ]);
+      expect(shown.at(-1)).toBe("  … 2 more; list them all with audit limit=12");
+      const all = section(
+        (yield* audit.audit(auditor, { since: "2026-11-01", includeClaudeLogs: false, limit: 12 }))
+          .text,
+      );
+      expect(all).toHaveLength(13);
+      expect(all.at(-1)).toBe("  A1 (P1, 2026-10-01) ~/.claude/AGENTS.md, open: forgot-rule-1");
+    }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
+  });
+
   it.effect("refuses audit, inspectThread, and markAuditDone while sim.enabled is off", () => {
     const sb = sandbox();
     return Effect.gen(function* () {
