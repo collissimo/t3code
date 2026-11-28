@@ -11,6 +11,7 @@ import * as NodePath from "node:path";
 import {
   DAY_MS,
   FORK_FAMILY_REASON,
+  SHELL_GLOB,
   SIM_DEFAULT_PAGE_CHARS,
   SIM_DEPENDS,
   SIM_FAILURE_RESULTS,
@@ -1297,6 +1298,9 @@ function readHarnessFile(
 }
 
 const countSquashed = (text: string, phrase: string) => text.split(phrase).length - 1;
+/** Whether a live attempt's anchor is still in its first file's (squashed) text. */
+const anchorHolds = (squashed: string, attempt: SimAttempt) =>
+  countSquashed(squashed, squash(attempt.anchor ?? "")) > 0;
 const occurrences = (text: string, phrase: string | null) =>
   countSquashed(squash(text), squash(phrase ?? ""));
 
@@ -1414,7 +1418,7 @@ export function inspectHarness(state: SimState, paths: SimResolvedPaths): SimHar
       if (first.startsWith("~/.claude/"))
         drift.push({ attempt, reason: `${first} does not exist` });
       else unchecked.push(attempt);
-    } else if (!countSquashed(entry.squashed, anchors.get(attempt) ?? "")) {
+    } else if (!anchorHolds(entry.squashed, attempt)) {
       drift.push({ attempt, reason: `"${attempt.anchor}" is no longer in ${first}` });
     }
   }
@@ -3349,7 +3353,11 @@ function diffPreview(before: string, after: string): string {
 }
 
 function proposedContent(request: SimApplyHarnessChangeRequest, current: string | null): string {
-  if (request.oldText !== undefined || request.newText !== undefined) {
+  const replaces = request.oldText !== undefined || request.newText !== undefined;
+  if (replaces && (request.content !== undefined || request.append !== undefined)) {
+    throw invalid("give either oldText and newText, or content (with append), not both");
+  }
+  if (replaces) {
     if (request.oldText === undefined || request.newText === undefined) {
       throw invalid("give both oldText and newText for a replacement");
     }
@@ -3372,6 +3380,47 @@ function proposedContent(request: SimApplyHarnessChangeRequest, current: string 
   return request.content;
 }
 
+interface HarnessTarget {
+  /** The file a write replaces: the symlink's target when the path is a link. */
+  readonly writeTarget: string;
+  readonly mode: number | undefined;
+  /** Bytes on disk, or null when nothing exists at the path yet. */
+  readonly original: Buffer | null;
+}
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** What an apply would replace: a regular file (also through a symlink) or nothing yet. */
+function readHarnessTarget(absolute: string, shown: string): HarnessTarget {
+  let writeTarget = absolute;
+  let stat: NodeFS.Stats | undefined;
+  try {
+    stat = NodeFS.lstatSync(absolute, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) {
+      writeTarget = NodeFS.realpathSync(absolute);
+      stat = NodeFS.statSync(writeTarget);
+    }
+  } catch (error) {
+    throw fail("io", `cannot inspect ${shown}: ${errorText(error)}`);
+  }
+  if (stat === undefined) return { writeTarget, mode: undefined, original: null };
+  if (stat.isDirectory()) {
+    throw fail("forbidden_path", `${shown} is a directory; name a single harness file`);
+  }
+  if (!stat.isFile()) throw fail("forbidden_path", `${shown} is not a regular file`);
+  try {
+    return { writeTarget, mode: stat.mode & 0o7777, original: NodeFS.readFileSync(writeTarget) };
+  } catch (error) {
+    throw fail("io", `cannot read ${shown}: ${errorText(error)}`);
+  }
+}
+
+const sameTarget = (a: HarnessTarget, b: HarnessTarget) =>
+  a.writeTarget === b.writeTarget &&
+  (a.original === null
+    ? b.original === null
+    : b.original !== null && a.original.equals(b.original));
+
 export interface SimHarnessChangeOutcome {
   readonly result: SimApplyHarnessChangeResult;
   /** Files of the recorded attempt, in the record's spelling; empty for a dry run. */
@@ -3385,6 +3434,9 @@ export function runApplyHarnessChange(
   request: SimApplyHarnessChangeRequest,
   options: { readonly classify: (absolute: string) => "record" | "harness" | null },
 ): SimHarnessChangeOutcome {
+  if (SHELL_GLOB.test(request.file)) {
+    throw fail("forbidden_path", `${request.file} is a glob pattern; name a single harness file`);
+  }
   const absolute = NodePath.resolve(
     caller.workspaceRoot ?? paths.homeDir,
     expandCallerPath(request.file, paths),
@@ -3436,24 +3488,30 @@ export function runApplyHarnessChange(
     resolveCallerFile(item, caller, paths),
   );
   const files = [file, ...attemptFiles.filter((item) => item !== file)];
-  let writeTarget = absolute;
-  let originalMode: number | undefined;
-  let current: string | null = null;
-  let existed = false;
-  try {
-    writeTarget = NodeFS.realpathSync(absolute);
-    const stat = NodeFS.statSync(writeTarget);
-    originalMode = stat.mode & 0o7777;
-    current = NodeFS.readFileSync(writeTarget, "utf8");
-    existed = true;
-  } catch {
-    writeTarget = absolute;
-    current = null;
-  }
+  const before = readHarnessTarget(absolute, request.file);
+  const { writeTarget, mode, original } = before;
+  const current = original?.toString("utf8") ?? null;
   const next = proposedContent(request, current);
   if (next === current) throw invalid("the change leaves the file as it is");
   const overrides = new Map([[file, next]]);
   const prepared = prepareAttempt(paths, loaded, caller, { ...request.attempt, files }, overrides);
+  const nextSquashed = squash(next);
+  const broken = allAttempts(loaded.state).filter(
+    (attempt) =>
+      attempt.live &&
+      attempt.files[0] === file &&
+      !supersedes.has(attempt.id) &&
+      !anchorHolds(nextSquashed, attempt),
+  );
+  if (broken.length) {
+    throw fail("drift", [
+      ...broken.map(
+        (attempt) =>
+          `DRIFT ${attempt.id}: this edit removes or rewords its anchor "${attempt.anchor}" in ${file}`,
+      ),
+      "Keep the other recorded rules in this file intact, or name the attempt this change replaces in supersedes.",
+    ]);
+  }
   const target = prepared.target;
   const predicted = Array.isArray(prepared.data.predicted)
     ? (prepared.data.predicted as Array<string>)
@@ -3477,9 +3535,15 @@ export function runApplyHarnessChange(
       recordedFiles: [],
     };
   }
-  const original = existed ? NodeFS.readFileSync(writeTarget) : null;
+  // Another tool may have written the file since it was read; do not overwrite that edit.
+  if (!sameTarget(before, readHarnessTarget(absolute, request.file))) {
+    throw fail(
+      "drift",
+      `${request.file} changed on disk while this edit was prepared; read it again`,
+    );
+  }
   NodeFS.mkdirSync(NodePath.dirname(writeTarget), { recursive: true });
-  writeWhole(writeTarget, next, { mode: originalMode });
+  writeWhole(writeTarget, next, { mode });
   let done: ReturnType<typeof append>;
   try {
     // On disk now: the anchor must hold there, not only in the proposal.
@@ -3488,7 +3552,7 @@ export function runApplyHarnessChange(
   } catch (error) {
     // Once the journal holds the attempt, the edit is recorded: keep it even if a later step (sim.json, backup) failed.
     if (readJournal(paths.journalPath).events.length <= loaded.journal.events.length) {
-      if (original !== null) writeWhole(writeTarget, original, { mode: originalMode });
+      if (original !== null) writeWhole(writeTarget, original, { mode });
       else NodeFS.rmSync(writeTarget, { force: true });
     }
     throw error;
