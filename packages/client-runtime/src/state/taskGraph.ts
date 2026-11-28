@@ -3,12 +3,15 @@ import type {
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
   OrchestrationV2WorkflowAgent,
+  ThreadId,
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
 import * as DateTime from "effect/DateTime";
+import { mFallback, msg } from "gt-i18n";
+import type { MFunctionType } from "gt-i18n/types";
 
 import { formatSubagentDisplayTitle } from "./subagentDisplay.ts";
-import { promptTitle } from "./subagentRuntime.ts";
+import { isoFromEpochMillis, promptTitle, type RuntimeSubagent } from "./subagentRuntime.ts";
 import { resolveActiveThreadRun } from "./threadWorkflows.ts";
 
 type Projection = Pick<
@@ -26,14 +29,15 @@ export interface TaskGraphNode {
   readonly children: ReadonlyArray<TaskGraphNode>;
   /** Share of finished leaves below this node, 0 to 1; 1 for a finished leaf. */
   readonly progress: number;
-}
-
-export interface TaskGraph {
-  readonly root: TaskGraphNode;
+  /** Leaves below this node; 0 for a leaf, which has nothing to count. */
   readonly leafCount: number;
   readonly completedLeafCount: number;
-  /** The deepest nodes still working, in reading order. */
-  readonly running: ReadonlyArray<TaskGraphNode>;
+  /** What a working agent last reported doing. */
+  readonly activity: string | null;
+  /** The thread a delegated agent works in. */
+  readonly childThreadId: ThreadId | null;
+  /** When it started and ended; null for a step, which records neither. */
+  readonly timing: Pick<RuntimeSubagent, "status" | "startedAt" | "completedAt"> | null;
 }
 
 const RUN_STATUS: Record<OrchestrationV2Run["status"], TaskGraphStatus> = {
@@ -69,17 +73,23 @@ const WORKFLOW_AGENT_STATUS: Record<OrchestrationV2WorkflowAgent["state"], TaskG
 };
 
 function node(
-  input: Omit<TaskGraphNode, "progress" | "status"> & { readonly status?: TaskGraphStatus },
+  input: Pick<TaskGraphNode, "id" | "kind" | "label" | "children"> &
+    Partial<Pick<TaskGraphNode, "status" | "activity" | "childThreadId" | "timing">>,
 ): TaskGraphNode {
-  const leaves = input.children.length === 0 ? null : collectLeaves(input.children);
+  const leaves = collectLeaves(input.children);
+  const completedLeafCount = leaves.filter((leaf) => leaf.status === "completed").length;
   const status = input.status ?? statusFromChildren(input.children);
-  const progress =
-    leaves === null
-      ? status === "completed"
-        ? 1
-        : 0
-      : leaves.filter((leaf) => leaf.status === "completed").length / leaves.length;
-  return { ...input, status, progress };
+  return {
+    activity: null,
+    childThreadId: null,
+    timing: null,
+    ...input,
+    status,
+    progress:
+      leaves.length === 0 ? (status === "completed" ? 1 : 0) : completedLeafCount / leaves.length,
+    leafCount: leaves.length,
+    completedLeafCount,
+  };
 }
 
 /** A grouping node without a status of its own reads as its children's state. */
@@ -96,15 +106,6 @@ function collectLeaves(nodes: ReadonlyArray<TaskGraphNode>): TaskGraphNode[] {
   return nodes.flatMap((child) =>
     child.children.length === 0 ? [child] : collectLeaves(child.children),
   );
-}
-
-/** A working agent whose own agents are all settled still counts as working itself. */
-function activeWork(nodes: ReadonlyArray<TaskGraphNode>): TaskGraphNode[] {
-  return nodes.flatMap((child) => {
-    if (child.status !== "running") return [];
-    const deeper = activeWork(child.children);
-    return deeper.length > 0 ? deeper : [child];
-  });
 }
 
 function firstLine(text: string): string {
@@ -126,6 +127,15 @@ function workflowChildren(subagent: OrchestrationV2Subagent): TaskGraphNode[] {
       label: agent.label,
       status: WORKFLOW_AGENT_STATUS[agent.state],
       children: [],
+      timing: {
+        status: agent.state === "queued" ? "pending" : agent.state,
+        startedAt: isoFromEpochMillis(agent.startedAt),
+        completedAt:
+          isoFromEpochMillis(agent.completedAt) ??
+          (agent.startedAt !== undefined && agent.durationMs !== undefined
+            ? isoFromEpochMillis(agent.startedAt + agent.durationMs)
+            : null),
+      },
     });
   const agents = copySorted(workflow.agents, (a, b) => a.index - b.index);
   if (workflow.phases.length === 0) return agents.map(agentNode);
@@ -158,7 +168,10 @@ function startOrder(subagent: OrchestrationV2Subagent): number {
  * Agents nest under the agent that started them, and a workflow under its phases.
  * Null only before the thread's first turn starts; a turn without steps or agents is the prompt alone.
  */
-export function deriveTaskGraph(projection: Projection): TaskGraph | null {
+export function deriveTaskGraph(
+  projection: Projection,
+  resolve: MFunctionType = mFallback,
+): TaskGraphNode | null {
   const run =
     resolveActiveThreadRun(projection) ??
     projection.runs.reduce<OrchestrationV2Run | null>(
@@ -202,6 +215,17 @@ export function deriveTaskGraph(projection: Projection): TaskGraph | null {
       kind: "agent",
       label: formatSubagentDisplayTitle(subagent.title ?? promptTitle(firstLine(subagent.prompt))),
       status: SUBAGENT_STATUS[subagent.status],
+      activity:
+        SUBAGENT_STATUS[subagent.status] === "running"
+          ? subagent.progress?.replace(/\s+/gu, " ").trim() || null
+          : null,
+      childThreadId: subagent.childThreadId,
+      timing: {
+        status: subagent.status,
+        startedAt: subagent.startedAt === null ? null : DateTime.formatIso(subagent.startedAt),
+        completedAt:
+          subagent.completedAt === null ? null : DateTime.formatIso(subagent.completedAt),
+      },
       children: [
         ...workflowChildren(subagent),
         ...subagents.filter((child) => child.parentNodeId === subagent.id).map(agentNode),
@@ -214,21 +238,20 @@ export function deriveTaskGraph(projection: Projection): TaskGraph | null {
   const children = [...steps, ...agents];
 
   const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
-  const root = node({
+  return node({
     id: run.id,
     kind: "prompt",
     label:
-      message === undefined || message.workflowScript
-        ? "Prompt"
-        : promptTitle(firstLine(message.text)) || "Prompt",
+      (message === undefined || message.workflowScript
+        ? ""
+        : promptTitle(firstLine(message.text))) ||
+      resolve(msg("Prompt", { $context: "the message that started the current turn" })),
     status: runStatus,
     children,
+    timing: {
+      status: runEnded ? "completed" : "running",
+      startedAt: run.startedAt === null ? null : DateTime.formatIso(run.startedAt),
+      completedAt: run.completedAt === null ? null : DateTime.formatIso(run.completedAt),
+    },
   });
-  const leaves = collectLeaves(children);
-  return {
-    root,
-    leafCount: leaves.length,
-    completedLeafCount: leaves.filter((leaf) => leaf.status === "completed").length,
-    running: activeWork(children),
-  };
 }

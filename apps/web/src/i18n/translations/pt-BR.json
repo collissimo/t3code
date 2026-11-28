@@ -13132,5 +13132,8 @@
   "c63d942911808821": "Verde",
   "75f923f6e3e41def": "Branco",
   "04cabf0f2aa08368": "Preto",
-  "a992afd4cdaa1317": "Cancelar desenho"
+  "a992afd4cdaa1317": "Cancelar desenho",
+  "cd9e0573b4527cba": "Não iniciado",
+  "9ccf0467940ab333": "{done} de {total} concluídos",
+  "235f8608ba0289ae": "Prompt"
 }

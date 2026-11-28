@@ -13139,5 +13139,8 @@
   "c63d942911808821": "Grön",
   "75f923f6e3e41def": "Vit",
   "04cabf0f2aa08368": "Svart",
-  "a992afd4cdaa1317": "Avbryt ritning"
+  "a992afd4cdaa1317": "Avbryt ritning",
+  "cd9e0573b4527cba": "Inte påbörjad",
+  "9ccf0467940ab333": "{done} av {total} klara",
+  "235f8608ba0289ae": "Prompt"
 }
