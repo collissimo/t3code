@@ -81,7 +81,8 @@ const AMENDABLE = {
   beforeOutcome: ["expect", "policy", "domain"],
   backfilledBeforeOutcome: ["round", "sample", "predicted"],
 };
-const RELATED_LIMIT = 3;
+// Related entries are demanded in brief (~1k chars each), so more of them fit than sim.mjs's 3 full reads.
+const RELATED_LIMIT = 8;
 const RELATED_FLOOR = 0.5;
 const RELATED_LENGTH = 0.5;
 const SEEN_DAYS = 14;
@@ -1508,10 +1509,11 @@ function demandShown(
   need: Need,
   text: string | null = null,
   hint = "",
+  named: ReadonlySet<string> = new Set(),
 ) {
   if (text !== null) {
     for (const id of relatedProblems(state, text)) {
-      if (!need.has(id)) need.set(id, ["full", "it shares words with your change"]);
+      if (!need.has(id)) need.set(id, ["brief", "it shares words with your change"]);
     }
   }
   const lacking = [...need].filter(
@@ -1520,7 +1522,9 @@ function demandShown(
   const unseen =
     text === null
       ? []
-      : state.problems.filter((problem) => !shown.has(problem.id) && !need.has(problem.id));
+      : state.problems.filter(
+          (problem) => !shown.has(problem.id) && !named.has(problem.id) && !need.has(problem.id),
+        );
   if (!lacking.length && !unseen.length) return;
   const lines: Array<string> = [];
   for (const level of ["full", "brief"] as const) {
@@ -1536,12 +1540,8 @@ function demandShown(
     lines.push(...group.map(([id, [, why]]) => `${indexLine(findProblem(state, id)!)}  <- ${why}`));
   }
   if (unseen.length) {
-    const few = unseen.length < state.problems.length;
-    const command = few
-      ? `SIM read action "show" with ids ${unseen.map((problem) => problem.id).join(" ")} and brief: true`
-      : 'SIM read action "brief_all"';
     lines.push(
-      `a new root cause needs the whole record in view first: ${command} (${few ? "" : "every page; "}${unseen.length} of ${state.problems.length} entries not shown to this session as they are now)`,
+      `a new root cause needs every root cause in view first: SIM read action "index" (every page; ${unseen.length} of ${state.problems.length} entries not shown to this session under their current name)`,
     );
   }
   lines.push(
@@ -1554,6 +1554,7 @@ function requireReading(
   state: SimState,
   shown: ReadonlyMap<string, "full" | "brief">,
   input: Data,
+  named: ReadonlySet<string>,
 ) {
   const { need, text } = mustReadInFull(state, input);
   demandShown(
@@ -1562,6 +1563,7 @@ function requireReading(
     need,
     text,
     'If one of these entries is the root cause of your change, record under it ("problem"). ',
+    named,
   );
   return [...need.keys()];
 }
@@ -1909,6 +1911,8 @@ interface SeenLog {
   at: Record<string, number>;
   index_at?: number;
   files_at?: Record<string, number>;
+  /** Entries whose current name an index page showed: enough to rule them out as the home of a new root cause. */
+  named?: Record<string, { mark: string; at: number }>;
   t3_epoch?: number;
 }
 
@@ -2184,14 +2188,42 @@ function currentLog(paths: SimResolvedPaths, session: string, scope: SimSeenScop
   return fresh;
 }
 
-function markIndexShown(paths: SimResolvedPaths, scope: SimSeenScope, file: string | null = null) {
+const nameMark = (problem: SimProblem) => sha(problem.name).slice(0, 16);
+
+function markIndexShown(
+  paths: SimResolvedPaths,
+  scope: SimSeenScope,
+  file: string | null = null,
+  listed: ReadonlyArray<SimProblem> = [],
+) {
   const now = Date.now();
   for (const session of scope.sessions) {
     const log = currentLog(paths, session, scope);
     if (file) log.files_at = { ...log.files_at, [file]: now };
     else log.index_at = now;
+    if (listed.length) {
+      log.named = { ...log.named };
+      for (const problem of listed) log.named[problem.id] = { mark: nameMark(problem), at: now };
+    }
     saveSeen(paths, session, log);
   }
+}
+
+/** Entries the caller saw listed under their current name in this context epoch. */
+function namedTo(paths: SimResolvedPaths, state: SimState, scope: SimSeenScope): Set<string> {
+  const named = new Set<string>();
+  const now = Date.now();
+  for (const session of scope.sessions) {
+    const log = readSeen(paths, session);
+    if ((log.t3_epoch ?? 0) < scope.epoch) continue;
+    for (const problem of state.problems) {
+      const seen = log.named?.[problem.id];
+      if (!seen || seen.mark !== nameMark(problem) || seen.at < scope.resetAt) continue;
+      if (session === SIM_UNKNOWN && now - seen.at > SITTING_MINUTES * 60_000) continue;
+      named.add(problem.id);
+    }
+  }
+  return named;
 }
 
 export function markShown(
@@ -2565,7 +2597,15 @@ export function runRead(context: SimReadContext, request: SimReadRequest): SimRe
         head,
         units: state.problems.map(indexLine),
         tail,
-        shown: writable ? () => markIndexShown(paths, scope) : null,
+        shown: writable
+          ? (parts) =>
+              markIndexShown(
+                paths,
+                scope,
+                null,
+                parts.map(({ index }) => state.problems[index]!),
+              )
+          : null,
       });
       return { text };
     }
@@ -2974,7 +3014,12 @@ function prepareAttempt(
   }
   const findings = checkAgainstFiles(data, paths, overrides);
   const scope = seenScope(paths, caller);
-  data.considered = requireReading(state, shownTo(paths, state, scope), data);
+  data.considered = requireReading(
+    state,
+    shownTo(paths, state, scope),
+    data,
+    namedTo(paths, state, scope),
+  );
   if (data.backfilled !== true) {
     requireIndexConsulted(
       paths,
@@ -3057,7 +3102,7 @@ function writeShown(
   const need: Need = new Map();
   for (const [problem, level, why] of needOf(state))
     if (problem) need.set(problem.id, [level, why]);
-  demandShown(state, before, need, textOf(state));
+  demandShown(state, before, need, textOf(state), "", namedTo(paths, state, scope));
   const done = append(paths, op, data, stampCtx);
   keepShown(paths, before, done.state, scope);
   return done;

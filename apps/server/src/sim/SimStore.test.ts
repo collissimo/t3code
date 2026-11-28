@@ -529,10 +529,28 @@ describe("SimStore seen tracking", () => {
     expect(SimStore.shownTo(sb.paths, state, scope).get("P1")).toBe("full");
   });
 
-  it("asks a new root cause for the whole record in brief and its closest entries in full", () => {
+  it("asks a new root cause for every name in the index and its closest entries in brief", () => {
     using sb = sandbox();
-    sb.harness("AGENTS.md", `- ${RULE}\n- Always quote the failing build output.\n`);
+    sb.harness(
+      "AGENTS.md",
+      `- ${RULE}\n- Always quote the failing build output.\n- Never force push.\n`,
+    );
     recordRule(sb.paths);
+    read(sb.paths, author);
+    write(sb.paths, author, {
+      action: "attempt",
+      input: {
+        new: "Agents force push shared feature branches without consent",
+        action: "add",
+        what: "Forbid force push",
+        why: "Lost reviewer commits",
+        files: ["~/.claude/AGENTS.md"],
+        anchor: "Never force push.",
+        depends_on: ["user"],
+        predicted: ["force-push-loss"],
+        expect: "No force pushes",
+      },
+    });
     const newCause = () =>
       write(sb.paths, reviewer, {
         action: "attempt",
@@ -550,11 +568,22 @@ describe("SimStore seen tracking", () => {
       });
     const unseen = failure(newCause);
     expect(unseen.code).toBe("seen_required");
-    expect(unseen.problems.join("\n")).toMatch(/read this entry in full first: .*P1/);
-    read(sb.paths, reviewer);
-    expect(failure(newCause).problems.join("\n")).toMatch(/shares words with your change/);
+    expect(unseen.problems.join("\n")).toMatch(/at least in brief first: .*ids P1 and brief/);
+    expect(unseen.problems.join("\n")).toMatch(/every root cause in view first: .*"index"/);
     read(sb.paths, reviewer, ["P1"]);
-    expect(newCause().problemId).toBe("P2");
+    expect(failure(newCause).problems.join("\n")).not.toMatch(/P1/);
+    readIndex(sb.paths, reviewer);
+    write(sb.paths, author, {
+      action: "amend",
+      target: "P2",
+      field: "name",
+      value: "Agents rewrite shared branch history without asking anyone first",
+      reason: "clearer",
+    });
+    // A renamed entry is a different candidate home: its new name must be seen again.
+    expect(failure(newCause).problems.join("\n")).toMatch(/1 of 2 entries not shown/);
+    readIndex(sb.paths, reviewer);
+    expect(newCause().problemId).toBe("P3");
   });
 
   it("voids readings from before a compaction, across reloads and for the native session too", () => {

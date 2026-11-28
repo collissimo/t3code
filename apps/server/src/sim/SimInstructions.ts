@@ -454,7 +454,7 @@ function simGuideSection(
     "## Self-Improvement Memory (SIM)",
     "",
     "SIM records every change to the agent harness across providers and models. Use its T3 tools `sim_read`, `sim_write` and `sim_apply_harness_change`.",
-    "- Before you edit a harness file (`AGENTS.md`, `CLAUDE.md`, harness notes or hooks), call `sim_read`: `index` or `by_file` first, then `show` on the relevant P-ids, or `brief_all` before you open a new root cause.",
+    "- Before you edit a harness file (`AGENTS.md`, `CLAUDE.md`, harness notes or hooks), call `sim_read`: `index` or `by_file` first, then `show` on the relevant P-ids. Before you open a new root cause, read every `index` page; the write then names the closest entries to read in brief.",
     "- Make the edit with `sim_apply_harness_change`, which edits and records in one step (live edits require full-access/default mode; pass `dryRun: true` in narrower modes or when the user must approve first). Never edit `sim.json`, `sim.jsonl` or `sim.lock` directly.",
     "- Never grade your own change `fixed` from this thread. A later session or an independent `delegate_task` grader records the outcome with `sim_write` (`observe`).",
     ...(advisor === null
