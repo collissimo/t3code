@@ -11,6 +11,7 @@ import {
   SimService,
   SimServiceError,
   classifyHarnessPath,
+  harnessTargetCovers,
   resolveSimPaths,
   type SimResolvedPaths,
   type SimSettingsConfig,
@@ -246,10 +247,11 @@ const make = Effect.gen(function* () {
           threadCaller(threadId, workspaceRoot),
           paths,
         );
-        if (runId !== undefined)
-          return recent.get(recentKey(threadId, runId))?.has(wanted) ?? false;
+        const covers = (files: ReadonlySet<string> | undefined) =>
+          [...(files ?? [])].some((recorded) => harnessTargetCovers(wanted, recorded));
+        if (runId !== undefined) return covers(recent.get(recentKey(threadId, runId)));
         for (const [key, files] of recent) {
-          if (key.split("\u0000")[0] === threadId && files.has(wanted)) return true;
+          if (key.split("\u0000")[0] === threadId && covers(files)) return true;
         }
         return false;
       },

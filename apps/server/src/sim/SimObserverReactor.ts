@@ -31,8 +31,10 @@ import {
   classifyHarnessPath,
   expandHarnessFile,
   expandHomeString,
+  harnessTargetCovers,
   localIsoDay,
   resolveSimPaths,
+  SHELL_GLOB,
 } from "./SimContracts.ts";
 import * as SimStore from "./SimStore.ts";
 
@@ -241,7 +243,15 @@ function targetDirectory(args: ReadonlyArray<ShellWord>): ShellWord | undefined 
   return undefined;
 }
 
-/** Combine a directory destination with each source operand's basename so file classifiers see the written file. */
+/** `src/`, which rsync copies as its contents, or `src/.`, which cp copies the same way. */
+function namesContents(name: string, source: ShellWord): boolean {
+  return (name === "rsync" && source.value.endsWith("/")) || /(?:^|\/)\.\/*$/.test(source.value);
+}
+
+/**
+ * Combine a directory destination with each source operand's basename so file classifiers see the
+ * written file. A glob keeps its pattern (`dir/*.mjs`); a copied directory's contents become `dir/*`.
+ */
 function joinTargetDirectory(
   name: string,
   directory: ShellWord,
@@ -249,11 +259,11 @@ function joinTargetDirectory(
 ): Array<ShellWord> {
   const joined: Array<ShellWord> = [];
   for (const source of sources) {
-    // A glob, or rsync's `dir/` (which copies the contents), names no single file to join.
-    if (source.dynamic || /[*?[]/.test(source.value)) continue;
-    if (name === "rsync" && source.value.endsWith("/")) continue;
-    const base = NodePath.posix.basename(source.value.replace(/\/+$/, ""));
-    if (!base || base === "." || base === "..") continue;
+    if (source.dynamic) continue;
+    const base = namesContents(name, source)
+      ? "*"
+      : NodePath.posix.basename(source.value.replace(/\/+$/, ""));
+    if (!base || base === "..") continue;
     joined.push({
       kind: "word",
       value: NodePath.posix.join(directory.value, base),
@@ -280,13 +290,15 @@ function commandWriteTargets(words: ReadonlyArray<ShellWord>): Array<ShellWord> 
     const written = joinTargetDirectory(name, directory, operands);
     return name === "mv" ? [...operands, ...written] : written;
   }
-  // With two or more sources, or a trailing slash, the last operand is a directory.
+  // With two or more sources (a glob may be many), contents, or a trailing slash, the last operand is a directory.
+  const sources = operands.slice(0, -1);
   if (
-    operands.length >= 2 &&
+    sources.length > 0 &&
     (LAST_ARG_WRITERS.has(name) || name === "mv") &&
-    (operands.length >= 3 || operands[operands.length - 1]!.value.endsWith("/"))
+    (sources.length >= 2 ||
+      operands[operands.length - 1]!.value.endsWith("/") ||
+      sources.some((source) => SHELL_GLOB.test(source.value) || namesContents(name, source)))
   ) {
-    const sources = operands.slice(0, -1);
     const written = joinTargetDirectory(name, operands[operands.length - 1]!, sources);
     return name === "mv" ? [...sources, ...written] : written;
   }
@@ -351,7 +363,8 @@ function directoryAfter(
   if (name === "cd") {
     const directory = args.find((word) => word.value === "-" || !word.value.startsWith("-"));
     if (!directory) return "~";
-    if (directory.dynamic || directory.value === "-" || /[*?[]/.test(directory.value)) return null;
+    if (directory.dynamic || directory.value === "-" || SHELL_GLOB.test(directory.value))
+      return null;
     return resolveShellPath(cwd, directory.value);
   }
   if (name === "pushd") {
@@ -364,7 +377,11 @@ function directoryAfter(
       dirStack.push(cwd);
       return top;
     }
-    if (directory.dynamic || STACK_INDEX.test(directory.value) || /[*?[]/.test(directory.value)) {
+    if (
+      directory.dynamic ||
+      STACK_INDEX.test(directory.value) ||
+      SHELL_GLOB.test(directory.value)
+    ) {
       dirStack.push(cwd);
       return null;
     }
@@ -599,7 +616,7 @@ const make = Effect.gen(function* () {
     }
     const unrecorded: Array<string> = [];
     for (const file of pending) {
-      if (recordedToday.has(file)) continue;
+      if ([...recordedToday].some((recorded) => harnessTargetCovers(file, recorded))) continue;
       if (
         yield* sim.hasRecentAttemptForFile({
           threadId: event.threadId,
