@@ -448,7 +448,9 @@ function applyAttempt(state: SimState, data: unknown, ctx: EventContext, paths: 
         errors.push('an "add" supersedes nothing; use revise or replace');
       }
       if ((input.action === "revise" || input.action === "replace") && !supersedesList.length) {
-        errors.push(`a ${input.action} must name the attempt it changes in supersedes`);
+        errors.push(
+          `a ${input.action} must name the attempt it changes in supersedes; a rule that is new is an "add"`,
+        );
       }
     }
     for (const id of supersedesList) {
@@ -712,8 +714,7 @@ function applyAmend(state: SimState, data: unknown, ctx: EventContext, paths: Si
     else if (AMENDABLE.backfilledBeforeOutcome.includes(field) && !attempt.backfilled) {
       extra = " after the fact (a prediction stands as it was made)";
     } else if ([...AMENDABLE.beforeOutcome, ...AMENDABLE.backfilledBeforeOutcome].includes(field)) {
-      extra =
-        " once it has had an outcome (what was predicted, and where, stands as it was judged)";
+      extra = ` once it has had an outcome (what was predicted, and where, stands as it was judged)${attempt.live ? `; to change it, record a revise with supersedes ["${attempt.id}"] and the new ${field}` : ""}`;
     }
     throw invalid(`an attempt's ${field} cannot be amended${extra}`);
   }
@@ -2769,10 +2770,18 @@ const callerHarness = (caller: SimCallerContext) => caller.driver ?? caller.prov
 
 /** Fill what the server knows about the caller into an attempt the caller left open. */
 function resolveAttemptDefaults(
-  input: SimAttemptInput,
+  given: SimAttemptInput,
   caller: SimCallerContext,
   paths: SimResolvedPaths,
 ): SimAttemptInput {
+  // An entry id is never a model name: an attempt that names no entry meant it as `problem`.
+  const idAsPolicy =
+    given.problem === undefined &&
+    given.new === undefined &&
+    /^P\d+$/.test(given.policy?.trim() ?? "");
+  const input: SimAttemptInput = idAsPolicy
+    ? { ...given, problem: given.policy?.trim(), policy: undefined }
+    : given;
   const files = input.files?.map((file) => resolveCallerFile(file, caller, paths));
   const global = files?.length && files.every((file) => file.startsWith("~/.claude/"));
   const policy = input.policy ?? caller.model;
@@ -2848,6 +2857,14 @@ function attemptData(input: SimAttemptInput): Data {
   return data;
 }
 
+const realHarnessFile = (file: string, paths: SimResolvedPaths) => {
+  try {
+    return NodeFS.realpathSync(expandHarnessFile(file, paths));
+  } catch {
+    return file;
+  }
+};
+
 /**
  * Anchor checks right after the edit: the anchor must identify exactly one place, and the file that
  * holds it moves first. `overrides` stands in for files whose new content is not on disk yet.
@@ -2873,12 +2890,13 @@ function checkAgainstFiles(
       return text === null ? 0 : occurrences(text, anchor);
     });
     const holders = files.filter((_, index) => (hits[index] ?? 0) > 0);
+    const realHolders = new Set(holders.map((file) => realHarnessFile(file, paths)));
     const first = holders[0];
     if (!first) {
       findings.push(
         `the anchor is in none of ${files.join(", ")}; make the change first, and quote a phrase of the rule exactly`,
       );
-    } else if (holders.length > 1 || (hits[files.indexOf(first)] ?? 0) > 1) {
+    } else if (realHolders.size > 1 || (hits[files.indexOf(first)] ?? 0) > 1) {
       findings.push(
         `the anchor occurs more than once in ${holders.join(", ")}; quote a longer phrase that occurs once`,
       );
@@ -3226,8 +3244,13 @@ function observe(
   const harness = input.harness ?? callerHarness(caller);
   const policy = input.policy ?? caller.model;
   const domain = input.domain ?? hit?.attempt.domain;
+  const onlyPredicted =
+    NEEDS_PREDICTED.includes(input.result) && hit?.attempt.predicted.length === 1
+      ? hit.attempt.predicted[0]
+      : undefined;
+  const target = input.target ?? onlyPredicted;
   const observation: Data = {
-    ...(input.target !== undefined ? { target: input.target } : {}),
+    ...(target !== undefined ? { target } : {}),
     result: input.result,
     evidence: input.evidence,
     source: selfGradeReason ? "self" : input.source,

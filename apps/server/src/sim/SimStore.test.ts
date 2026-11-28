@@ -233,6 +233,49 @@ describe("SimStore journal", () => {
     );
     expect(backfill.problems.join()).toMatch(/a change made today is recorded as it is/);
   });
+
+  it("fills in what a write leaves unambiguous instead of refusing it", () => {
+    using sb = sandbox();
+    sb.harness("AGENTS.md", `- ${RULE}\n`);
+    recordRule(sb.paths);
+    observe(sb.paths, reviewer, { target: undefined });
+    expect(journal(sb.paths).at(-1)?.data.observation).toMatchObject({ target: "unverified-done" });
+    SimStore.runRead(
+      {
+        paths: sb.paths,
+        loaded: SimStore.loadReadOnly(sb.paths),
+        caller: author,
+        settings: { advisorModelSelection: null },
+        telemetry: [],
+      },
+      { action: "show", ids: ["P1"] },
+    );
+
+    // Two paths of one file, as with symlinked GEMINI.md copies, hold the anchor once.
+    sb.harness("notes/shared.md", "- Name the files you changed.\n");
+    const linked = NodePath.join(sb.paths.homeDir, ".gemini", "GEMINI.md");
+    NodeFS.mkdirSync(NodePath.dirname(linked), { recursive: true });
+    NodeFS.symlinkSync(NodePath.join(sb.paths.harnessDir, "notes", "shared.md"), linked);
+    write(sb.paths, author, {
+      action: "attempt",
+      input: {
+        policy: "P1",
+        action: "add",
+        what: "Rule to name changed files",
+        why: "A report left out a changed file",
+        files: ["~/.claude/notes/shared.md", "~/.gemini/GEMINI.md"],
+        anchor: "Name the files you changed",
+        depends_on: ["model"],
+        predicted: ["changed-file-missing"],
+        expect: "Reports list every changed file",
+      },
+    });
+    const attempt = SimStore.load(sb.paths).state.problems[0]!.attempts.at(-1)!;
+    expect(attempt).toMatchObject({
+      policy: "gpt-5",
+      files: ["~/.claude/notes/shared.md", "~/.gemini/GEMINI.md"],
+    });
+  });
 });
 
 describe("SimStore self-grading", () => {
