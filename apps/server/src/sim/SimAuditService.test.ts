@@ -51,7 +51,19 @@ interface SeedThread {
     readonly model: string;
     readonly provider?: string;
     readonly status?: string;
+    readonly day?: number;
+    readonly completedAt?: string;
+    readonly checkpointId?: string;
+    readonly restartContinuationOfRunId?: string;
+    readonly usageLimitContinuationOfRunId?: string;
     readonly user?: string;
+    readonly createdBy?: "user" | "agent";
+    readonly extraUsers?: ReadonlyArray<{
+      readonly text: string;
+      readonly minute: number;
+      readonly day?: number;
+      readonly createdBy?: "user" | "agent";
+    }>;
   }>;
   readonly assistant?: string;
 }
@@ -80,20 +92,46 @@ const seedThread = Effect.fn("test.seedThread")(function* (thread: SeedThread, d
     VALUES (${thread.id}, 'project-1', ${thread.title}, ${thread.provider}, 'full-access', 'default', ${at(day)}, ${at(day, 30)}, ${JSON.stringify(payload)})`;
   for (const [index, run] of thread.runs.entries()) {
     const ordinal = index + 1;
+    const runDay = run.day ?? day;
     const runId = `${thread.id}:run:${ordinal}`;
     const provider = run.provider ?? thread.provider;
     const messageId = `${runId}:user`;
     yield* sql`
       INSERT INTO orchestration_v2_projection_runs
-        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
-      VALUES (${runId}, ${thread.id}, ${ordinal}, ${provider}, ${run.status ?? "completed"}, ${at(day, ordinal)},
-        ${JSON.stringify({ providerInstanceId: provider, modelSelection: { instanceId: provider, model: run.model }, userMessageId: messageId })})`;
+        (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+      VALUES (${runId}, ${thread.id}, ${ordinal}, ${provider}, ${run.status ?? "completed"}, ${at(runDay, ordinal)}, ${run.completedAt ?? null},
+        ${JSON.stringify({
+          providerInstanceId: provider,
+          modelSelection: { instanceId: provider, model: run.model },
+          userMessageId: messageId,
+          ...(run.checkpointId ? { checkpointId: run.checkpointId } : {}),
+          ...(run.restartContinuationOfRunId
+            ? { restartContinuationOfRunId: run.restartContinuationOfRunId }
+            : {}),
+          ...(run.usageLimitContinuationOfRunId
+            ? { usageLimitContinuationOfRunId: run.usageLimitContinuationOfRunId }
+            : {}),
+        })})`;
     if (run.user) {
       yield* sql`
         INSERT INTO orchestration_v2_projection_messages
           (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
-        VALUES (${messageId}, ${thread.id}, ${runId}, 'user', 0, ${at(day, ordinal)}, ${at(day, ordinal)},
-          ${JSON.stringify({ text: `<t3_code_instructions>be terse, wrong instead</t3_code_instructions>${run.user}` })})`;
+        VALUES (${messageId}, ${thread.id}, ${runId}, 'user', 0, ${at(runDay, ordinal)}, ${at(runDay, ordinal)},
+          ${JSON.stringify({
+            text: `<t3_code_instructions>be terse, wrong instead</t3_code_instructions>${run.user}`,
+            ...(run.createdBy ? { createdBy: run.createdBy } : {}),
+          })})`;
+    }
+    for (const [extraIndex, extra] of (run.extraUsers ?? []).entries()) {
+      const extraDay = extra.day ?? runDay;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_messages
+          (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+        VALUES (${`${runId}:user:${extraIndex + 2}`}, ${thread.id}, ${runId}, 'user', 0, ${at(extraDay, extra.minute)}, ${at(extraDay, extra.minute)},
+          ${JSON.stringify({
+            text: extra.text,
+            ...(extra.createdBy ? { createdBy: extra.createdBy } : {}),
+          })})`;
     }
   }
   if (thread.assistant) {
@@ -110,12 +148,13 @@ const seedItem = Effect.fn("test.seedItem")(function* (
   type: string,
   payload: object,
   day: number,
+  status = "completed",
 ) {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`
     INSERT INTO orchestration_v2_projection_turn_items
       (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
-    VALUES (${`${threadId}:${type}:${JSON.stringify(payload).length}`}, ${threadId}, ${`${threadId}:run:1`}, 1, ${type}, 'completed', ${at(day, 5)}, ${JSON.stringify({ type, ...payload })})`;
+    VALUES (${`${threadId}:${type}:${status}:${JSON.stringify(payload).length}`}, ${threadId}, ${`${threadId}:run:1`}, 1, ${type}, ${status}, ${at(day, 5)}, ${JSON.stringify({ type, ...payload })})`;
 });
 
 const seedEvent = Effect.fn("test.seedEvent")(function* (
@@ -128,6 +167,21 @@ const seedEvent = Effect.fn("test.seedEvent")(function* (
   yield* sql`
     INSERT INTO orchestration_v2_events (event_id, thread_id, event_type, occurred_at, payload_json)
     VALUES (${`${threadId}:${type}`}, ${threadId}, ${type}, ${at(day, 10)}, ${JSON.stringify(payload)})`;
+});
+
+const seedAppEvent = Effect.fn("test.seedAppEvent")(function* (
+  threadId: string,
+  type: string,
+  payload: object,
+  day: number,
+  minute = 10,
+  streamVersion = 1,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    INSERT INTO orchestration_events
+      (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version)
+    VALUES (${`${threadId}:${type}:${streamVersion}`}, 'thread', ${threadId}, ${streamVersion}, ${type}, ${at(day, minute)}, 'server', ${JSON.stringify(payload)}, '{}', 2)`;
 });
 
 const auditor = { sessionId: "t3:auditor", threadId: ThreadId.make("auditor") };
@@ -675,6 +729,733 @@ describe("SimAuditService", () => {
       yield* settings.updateSettings({ sim: { enabled: true } });
       const inspection = yield* audit.inspectThread(auditor, "thread-co");
       expect(inspection.threadId).toBe("thread-codex");
+    }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
+  });
+
+  it.effect(
+    "reads orchestration_events, merges with legacy v2 events, and falls back to rolled_back runs without double-counting",
+    () => {
+      const sb = sandbox();
+      return Effect.gen(function* () {
+        yield* seedThread(
+          {
+            id: "thread-app-events",
+            title: "Model switched via app events",
+            provider: "claudeAgent",
+            runs: [{ model: "claude-opus-5-5", user: "Check model" }],
+          },
+          14,
+        );
+        yield* seedEvent(
+          "thread-app-events",
+          "checkpoint.rollback-requested",
+          { checkpointId: "cp-legacy" },
+          14,
+        );
+        yield* seedAppEvent(
+          "thread-app-events",
+          "thread.model-selection-updated",
+          {
+            providerInstanceId: "codex",
+            modelSelection: { instanceId: "codex", model: "gpt-5" },
+          },
+          14,
+          12,
+          1,
+        );
+
+        yield* seedThread(
+          {
+            id: "thread-pruned-rollback",
+            title: "Pruned rollback events",
+            provider: "codex",
+            runs: [
+              {
+                model: "gpt-5",
+                status: "rolled_back",
+                completedAt: at(15, 4),
+                checkpointId: "cp-pruned-1",
+                user: "Try change",
+              },
+            ],
+          },
+          15,
+        );
+
+        yield* seedThread(
+          {
+            id: "thread-telem-rollback",
+            title: "Telemetry rollback dedup",
+            provider: "codex",
+            runs: [
+              {
+                model: "gpt-5",
+                status: "rolled_back",
+                completedAt: at(15, 5),
+                checkpointId: "cp-run-1",
+                user: "Try change 2",
+              },
+            ],
+          },
+          15,
+        );
+        const sim = yield* SimService;
+        yield* sim.recordTelemetry({
+          ts: at(15, 5),
+          kind: "checkpoint_rollback",
+          threadId: "thread-telem-rollback",
+          checkpointId: "cp-target-0",
+        });
+
+        yield* seedThread(
+          {
+            id: "thread-event-rollback",
+            title: "Event rollback dedup",
+            provider: "codex",
+            runs: [
+              {
+                model: "gpt-5",
+                status: "rolled_back",
+                completedAt: at(15, 6),
+                checkpointId: "cp-run-2",
+                user: "Try change 3",
+              },
+            ],
+          },
+          15,
+        );
+        yield* seedAppEvent(
+          "thread-event-rollback",
+          "checkpoint.rollback-requested",
+          { checkpointId: "cp-ev-0" },
+          15,
+          6,
+          1,
+        );
+
+        const audit = yield* SimAuditService;
+        const report = yield* audit.audit(auditor, {
+          since: "2026-11-01",
+          includeClaudeLogs: false,
+        });
+        expect(report.signals.midThreadModelSwitches).toBe(1);
+        expect(report.signals.checkpointRollbacks).toBe(4);
+        expect(report.text).toContain(
+          "SWITCH thread-app-events: claudeAgent/claude-opus-5-5 -> codex/gpt-5",
+        );
+        expect(report.text).toContain("ROLLBACK 2026-11-15 thread-pruned-rollback -> cp-pruned-1");
+        expect(report.text).toContain("ROLLBACK 2026-11-15 thread-telem-rollback -> cp-target-0");
+        expect(report.text).not.toContain("cp-run-1");
+        expect(report.text).toContain("ROLLBACK 2026-11-15 thread-event-rollback -> cp-ev-0");
+        expect(report.text).not.toContain("cp-run-2");
+
+        const inspection = yield* audit.inspectThread(auditor, "thread-app-events");
+        expect(inspection.text.split("\n").slice(1)).toEqual([
+          "run 1 [claudeAgent/claude-opus-5-5] completed",
+          "U1 [2026-11-14 10:01:00]: Check model",
+          "ROLLBACK requested to cp-legacy",
+          "MODEL thread.model-selection-updated: codex/gpt-5",
+        ]);
+      }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
+    },
+  );
+
+  it.effect(
+    "excludes agent-created messages from turns and flags, preserves scheduled [SIM-AUDIT] skip and delegated review prompt detection",
+    () => {
+      const sb = sandbox();
+      return Effect.gen(function* () {
+        yield* seedThread(
+          {
+            id: "thread-agent-msgs",
+            title: "Watch & background messages",
+            provider: "claudeAgent",
+            runs: [
+              {
+                model: "claude-opus-5-5",
+                user: "PR #1 is still broken, wrong check",
+                createdBy: "agent",
+                extraUsers: [
+                  {
+                    text: '[T3 Code: the agent in T3 thread "parent" sent this message, not the user.]\n\nwhy did you break this?',
+                    minute: 2,
+                    createdBy: "user",
+                  },
+                  {
+                    text: "Please check the build",
+                    minute: 3,
+                    createdBy: "user",
+                  },
+                ],
+              },
+            ],
+          },
+          12,
+        );
+        yield* seedThread(
+          {
+            id: "thread-scheduled-audit",
+            title: "Weekly SIM Harness Audit",
+            provider: "claudeAgent",
+            runs: [
+              {
+                model: "claude-opus-5-5",
+                user: "[SIM-AUDIT] Weekly audit: wrong, failed",
+                createdBy: "agent",
+              },
+            ],
+          },
+          12,
+        );
+        yield* seedThread(
+          {
+            id: "thread:delegated-task:agent-review",
+            title: "Check output",
+            provider: "codex",
+            parent: "thread-agent-msgs",
+            runs: [
+              {
+                model: "gpt-5",
+                user: "Delegated task role: review\n\nReview the diff in this branch",
+                createdBy: "agent",
+              },
+            ],
+            assistant: "LGTM, no regressions.",
+          },
+          12,
+        );
+        const sim = yield* SimService;
+        yield* sim.recordTelemetry({
+          ts: at(12),
+          kind: "checkpoint_rollback",
+          threadId: "thread-scheduled-audit",
+          checkpointId: "cp-audit-self",
+        });
+
+        const audit = yield* SimAuditService;
+        const report = yield* audit.audit(auditor, {
+          since: "2026-11-01",
+          includeClaudeLogs: false,
+        });
+        expect(report.threadsScanned).toBe(2);
+        expect(report.signals.verbalCorrections).toBe(0);
+        expect(report.signals.checkpointRollbacks).toBe(0);
+        expect(report.signals.delegatedReviews).toBe(1);
+        expect(report.text).not.toContain("thread-scheduled-audit");
+        expect(report.text).not.toContain("cp-audit-self");
+        expect(report.text).toContain("REVIEW thread:delegated-task:agent-review");
+
+        const inspection = yield* audit.inspectThread(auditor, "thread-agent-msgs");
+        expect(inspection.text.split("\n")).toEqual([
+          "Thread thread-agent-msgs | Watch & background messages | models: claudeAgent/claude-opus-5-5 | runs: 1 | user turns: 1 | lines 1-3 of 3",
+          "run 1 [claudeAgent/claude-opus-5-5] completed",
+          "  agent-input [2026-11-12 10:01:00]: PR #1 is still broken, wrong check",
+          "U1 [2026-11-12 10:03:00]: Please check the build",
+        ]);
+      }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
+    },
+  );
+
+  it.effect(
+    "detects live mid-turn human steers and suppresses interrupts on delegated threads and continuations",
+    () => {
+      const sb = sandbox();
+      return Effect.gen(function* () {
+        yield* seedThread(
+          {
+            id: "thread-live-steer",
+            title: "Mid-turn steering",
+            provider: "codex",
+            runs: [
+              {
+                model: "gpt-5",
+                day: 10,
+                user: "Old run",
+                extraUsers: [{ text: "Old steer before window", minute: 2, day: 10 }],
+              },
+              {
+                model: "gpt-5",
+                day: 12,
+                user: "Build the login form",
+                extraUsers: [
+                  { text: "Background check finished", minute: 3, day: 12, createdBy: "agent" },
+                  { text: "Wait, validate emails too", minute: 4, day: 12, createdBy: "user" },
+                ],
+              },
+            ],
+          },
+          12,
+        );
+        yield* seedThread(
+          {
+            id: "thread-continuation",
+            title: "Server restarted",
+            provider: "claudeAgent",
+            runs: [
+              { model: "claude-opus-5-5", status: "interrupted", user: "Do task" },
+              {
+                model: "claude-opus-5-5",
+                restartContinuationOfRunId: "thread-continuation:run:1",
+                user: "Continue where you left off",
+              },
+              { model: "claude-opus-5-5", status: "interrupted", user: "More work" },
+              {
+                model: "claude-opus-5-5",
+                usageLimitContinuationOfRunId: "thread-continuation:run:3",
+                user: "Resume after limit",
+              },
+            ],
+          },
+          12,
+        );
+        yield* seedThread(
+          {
+            id: "thread:delegated-task:sub-steer",
+            title: "Delegated worker",
+            provider: "codex",
+            parent: "thread-live-steer",
+            runs: [
+              { model: "gpt-5", status: "interrupted", user: "First" },
+              {
+                model: "gpt-5",
+                user: "Second",
+                extraUsers: [{ text: "Third", minute: 3 }],
+              },
+            ],
+          },
+          12,
+        );
+
+        const audit = yield* SimAuditService;
+        const report = yield* audit.audit(auditor, {
+          since: "2026-11-11",
+          includeClaudeLogs: false,
+        });
+        expect(report.signals.interruptedWithSteer).toBe(1);
+        expect(report.text).toContain(
+          '  STEER thread-live-steer [codex/gpt-5], mid-turn: "Wait, validate emails too"',
+        );
+        expect(report.text).not.toContain("Old steer before window");
+        expect(report.text).not.toContain("thread-continuation");
+        expect(report.text).not.toContain("thread:delegated-task:sub-steer");
+      }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
+    },
+  );
+
+  it.effect(
+    "skips never-executed T3 tools and failed patches, filters errored Claude edits, and resolves cwd and direct record edits",
+    () => {
+      const sb = sandbox();
+      return Effect.gen(function* () {
+        yield* seedThread(
+          {
+            id: "thread-failed-items",
+            title: "Failed edits",
+            provider: "codex",
+            runs: [{ model: "gpt-5", user: "Try editing harness" }],
+          },
+          12,
+        );
+        yield* seedItem(
+          "thread-failed-items",
+          "file_change",
+          { fileName: NodePath.join(sb.harnessDir, "AGENTS.md") },
+          12,
+          "failed",
+        );
+        yield* seedItem(
+          "thread-failed-items",
+          "command_execution",
+          {
+            input: `echo bad >> ${NodePath.join(sb.harnessDir, "AGENTS.md")}`,
+            toolNonExecutionKind: "permission-rule",
+          },
+          12,
+          "failed",
+        );
+
+        const projects = NodePath.join(sb.harnessDir, "projects");
+        NodeFS.mkdirSync(NodePath.join(projects, "-work-repo"), { recursive: true });
+        const transcript = [
+          {
+            type: "user",
+            timestamp: at(13),
+            cwd: "/work/repo",
+            message: { content: "Update local skill" },
+          },
+          {
+            type: "assistant",
+            timestamp: at(13, 1),
+            message: {
+              model: "claude-opus-5-5",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "tool-err-edit",
+                  name: "Edit",
+                  input: { file_path: NodePath.join(sb.harnessDir, "AGENTS.md") },
+                },
+                {
+                  type: "tool_use",
+                  id: "tool-err-record",
+                  name: "Bash",
+                  input: { command: `echo bad >> ${sb.paths.journalPath}` },
+                },
+                {
+                  type: "tool_use",
+                  id: "tool-ok-skill",
+                  name: "Write",
+                  input: { file_path: ".claude/skills/lint/SKILL.md" },
+                },
+                {
+                  type: "tool_use",
+                  id: "tool-ok-record",
+                  name: "Bash",
+                  input: { command: `echo '{}' >> ${sb.paths.journalPath}` },
+                },
+              ],
+            },
+          },
+          {
+            type: "user",
+            timestamp: at(13, 2),
+            message: {
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: "tool-err-edit",
+                  is_error: true,
+                  content: "denied",
+                },
+                {
+                  type: "tool_result",
+                  tool_use_id: "tool-err-record",
+                  is_error: true,
+                  content: "denied",
+                },
+                {
+                  type: "tool_result",
+                  tool_use_id: "tool-ok-skill",
+                  is_error: false,
+                  content: "ok",
+                },
+                {
+                  type: "tool_result",
+                  tool_use_id: "tool-ok-record",
+                  is_error: false,
+                  content: "ok",
+                },
+              ],
+            },
+          },
+        ];
+        NodeFS.writeFileSync(
+          NodePath.join(projects, "-work-repo", "session-claude.jsonl"),
+          transcript.map((row) => JSON.stringify(row)).join("\n"),
+        );
+
+        const audit = yield* SimAuditService;
+        const report = yield* audit.audit(auditor, { since: "2026-11-01" });
+        expect(report.signals.unrecordedHarnessEdits).toBe(1);
+        expect(report.text).not.toContain("thread-failed-items");
+        expect(report.text).not.toContain("UNRECORDED?: ~/.claude/AGENTS.md");
+        expect(report.text).toContain(
+          "claude session-claude [claudeAgent/claude-opus-5-5] UNRECORDED?: /work/repo/.claude/skills/lint/SKILL.md",
+        );
+        expect(report.text).toContain(
+          "DIRECT RECORD EDIT 2026-11-13 claude session-claude [claudeAgent/claude-opus-5-5]: ~/.claude/sim/sim.jsonl",
+        );
+      }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
+    },
+  );
+
+  it.effect(
+    "deduplicates and prunes stale unrecorded_harness_edit in advisorEscalation and renders verify-gate.log",
+    () => {
+      const sb = sandbox();
+      return Effect.gen(function* () {
+        const sim = yield* SimService;
+        const recorder = {
+          sessionId: "t3:thread-rec",
+          threadId: ThreadId.make("thread-rec"),
+          model: "claude-opus-5-5",
+          driver: "claudeAgent",
+          workspaceRoot: "/work/repo",
+        };
+        yield* sim.read(recorder, { action: "index" });
+        yield* sim.applyHarnessChange(recorder, {
+          file: "~/.claude/AGENTS.md",
+          oldText: `- ${RULE}\n`,
+          newText: `- ${RULE}\n- Also print failing stderr.\n`,
+          attempt: {
+            new: "Agents omit stderr",
+            action: "add",
+            what: "Stderr rule",
+            why: "Hidden stderr",
+            anchor: "Also print failing stderr",
+            depends_on: ["model"],
+            predicted: ["omitted-stderr"],
+            expect: "Stderr printed",
+            files: ["~/.claude/AGENTS.md"],
+          },
+        });
+        yield* seedThread(
+          {
+            id: "thread-rec",
+            title: "Recorded later",
+            provider: "claudeAgent",
+            runs: [{ model: "claude-opus-5-5", user: "Update AGENTS" }],
+          },
+          12,
+        );
+        yield* seedItem(
+          "thread-rec",
+          "file_change",
+          { fileName: NodePath.join(sb.harnessDir, "AGENTS.md") },
+          12,
+        );
+        yield* seedThread(
+          {
+            id: "thread-unrec",
+            title: "Unrecorded once",
+            provider: "claudeAgent",
+            runs: [{ model: "claude-opus-5-5", user: "Edit note" }],
+          },
+          12,
+        );
+        yield* seedItem(
+          "thread-unrec",
+          "file_change",
+          { fileName: NodePath.join(sb.harnessDir, "notes", "unrec.md") },
+          12,
+        );
+
+        // One stale event for thread-rec and one duplicate event for thread-unrec must yield 1 unrecorded total (< 2 -> no repeated_drift).
+        yield* sim.recordTelemetry({
+          ts: at(12, 6),
+          kind: "unrecorded_harness_edit",
+          threadId: "thread-rec",
+          files: ["~/.claude/AGENTS.md"],
+        });
+        yield* sim.recordTelemetry({
+          ts: at(12, 7),
+          kind: "unrecorded_harness_edit",
+          threadId: "thread-unrec",
+          files: ["~/.claude/notes/unrec.md"],
+        });
+
+        NodeFS.mkdirSync(NodePath.join(sb.harnessDir, "state"), { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(sb.harnessDir, "state", "verify-gate.log"),
+          [
+            JSON.stringify({
+              time: at(1, 0),
+              outcome: "would-block",
+              session: "old-sess",
+              repo: "/work/old",
+            }),
+            JSON.stringify({
+              time: at(12, 1),
+              outcome: "stamped",
+              session: "sess-123456789",
+              repo: "/work/repo",
+            }),
+            JSON.stringify({
+              time: at(12, 2),
+              outcome: "stamped",
+              session: "sess-123456789",
+              repo: "/work/repo",
+            }),
+            JSON.stringify({
+              time: at(12, 5),
+              outcome: "would-block",
+              session: "sess-123456789",
+              repo: "/work/repo",
+            }),
+          ].join("\n"),
+        );
+
+        const audit = yield* SimAuditService;
+        const report = yield* audit.audit(auditor, { since: "2026-11-10" });
+        expect(report.signals.unrecordedHarnessEdits).toBe(1);
+        expect(
+          report.advisorEscalation?.candidates.map((candidate) => candidate.kind) ?? [],
+        ).not.toContain("repeated_drift");
+        expect(report.text).toContain("verify-gate.log: 3 events (stamped=2, would-block=1)");
+        expect(report.text).toContain(
+          "  [2026-11-12T10:05] would-block session=sess-1234567 /work/repo",
+        );
+      }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
+    },
+  );
+
+  it.effect("skips a thread as an audit only by its title or first message", () => {
+    const sb = sandbox();
+    return Effect.gen(function* () {
+      yield* seedThread(
+        {
+          id: "thread-mentions-audit",
+          title: "Harness work",
+          provider: "codex",
+          runs: [
+            { model: "gpt-5", user: "Tighten the build rule" },
+            {
+              model: "gpt-5",
+              user: "Background command finished: the schedule carries the [SIM-AUDIT] marker",
+              createdBy: "agent",
+            },
+            { model: "gpt-5", user: "No, that is wrong, revert the stderr rule" },
+          ],
+        },
+        12,
+      );
+      yield* seedItem(
+        "thread-mentions-audit",
+        "file_change",
+        { fileName: NodePath.join(sb.harnessDir, "AGENTS.md") },
+        12,
+      );
+      const sim = yield* SimService;
+      yield* sim.recordTelemetry({
+        ts: at(12),
+        kind: "checkpoint_rollback",
+        threadId: "thread-mentions-audit",
+        checkpointId: "cp-kept",
+      });
+
+      const audit = yield* SimAuditService;
+      const report = yield* audit.audit(auditor, {
+        since: "2026-11-01",
+        includeClaudeLogs: false,
+      });
+      expect(report.threadsScanned).toBe(1);
+      expect(report.signals.verbalCorrections).toBe(1);
+      expect(report.text).toMatch(
+        /t3 thread-mentions-audit .* UNRECORDED\?: ~\/\.claude\/AGENTS\.md/,
+      );
+      expect(report.text).toContain("thread-mentions-audit -> cp-kept");
+    }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
+  });
+
+  it.effect("counts harness writes from commands that ran but exited non-zero", () => {
+    const sb = sandbox();
+    return Effect.gen(function* () {
+      yield* seedThread(
+        {
+          id: "thread-failed-command",
+          title: "Copy then test",
+          provider: "codex",
+          runs: [{ model: "gpt-5", user: "Copy the rule and run the tests" }],
+        },
+        12,
+      );
+      yield* seedItem(
+        "thread-failed-command",
+        "command_execution",
+        { input: `cp rule.md ${NodePath.join(sb.harnessDir, "notes", "ran.md")} && vp test` },
+        12,
+        "failed",
+      );
+
+      const projects = NodePath.join(sb.harnessDir, "projects", "-work-repo");
+      NodeFS.mkdirSync(projects, { recursive: true });
+      const transcript = [
+        { type: "user", timestamp: at(13), cwd: "/work/repo", message: { content: "Copy it" } },
+        {
+          type: "assistant",
+          timestamp: at(13, 1),
+          message: {
+            model: "claude-opus-5-5",
+            content: [
+              {
+                type: "tool_use",
+                id: "tool-bash-failed",
+                name: "Bash",
+                input: {
+                  command: `cp rule.md ${NodePath.join(sb.harnessDir, "notes", "claude-ran.md")} && vp test`,
+                },
+              },
+            ],
+          },
+        },
+        {
+          type: "user",
+          timestamp: at(13, 2),
+          message: {
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "tool-bash-failed",
+                is_error: true,
+                content: "1 test failed",
+              },
+            ],
+          },
+        },
+      ];
+      NodeFS.writeFileSync(
+        NodePath.join(projects, "session-bash.jsonl"),
+        transcript.map((row) => JSON.stringify(row)).join("\n"),
+      );
+
+      const audit = yield* SimAuditService;
+      const report = yield* audit.audit(auditor, { since: "2026-11-01" });
+      expect(report.text).toMatch(
+        /t3 thread-failed-command .* UNRECORDED\?: ~\/\.claude\/notes\/ran\.md/,
+      );
+      expect(report.text).toMatch(
+        /claude session-bash .* UNRECORDED\?: ~\/\.claude\/notes\/claude-ran\.md/,
+      );
+    }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
+  });
+
+  it.effect("treats every human message except the run's trigger as a steer", () => {
+    const sb = sandbox();
+    return Effect.gen(function* () {
+      yield* seedThread(
+        {
+          id: "thread-agent-run",
+          title: "Agent-started run",
+          provider: "codex",
+          runs: [
+            {
+              model: "gpt-5",
+              user: "Watch PR #1",
+              createdBy: "agent",
+              extraUsers: [{ text: "Also fix the flaky test", minute: 3, createdBy: "user" }],
+            },
+          ],
+        },
+        12,
+      );
+      yield* seedThread(
+        {
+          id: "thread-late-trigger",
+          title: "Trigger stored after a note",
+          provider: "codex",
+          runs: [
+            {
+              model: "gpt-5",
+              user: "Start the refactor",
+              extraUsers: [{ text: "Keep the old API", minute: 0 }],
+            },
+          ],
+        },
+        12,
+      );
+
+      const audit = yield* SimAuditService;
+      const report = yield* audit.audit(auditor, {
+        since: "2026-11-01",
+        includeClaudeLogs: false,
+      });
+      expect(report.text).toContain(
+        '  STEER thread-agent-run [codex/gpt-5], mid-turn: "Also fix the flaky test"',
+      );
+      expect(report.text).toContain(
+        '  STEER thread-late-trigger [codex/gpt-5], mid-turn: "Keep the old API"',
+      );
+      expect(report.text).not.toContain('mid-turn: "Start the refactor"');
     }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
   });
 });
