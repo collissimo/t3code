@@ -37,7 +37,7 @@ const OCCURRED_AT = "2026-11-19T12:00:00.000Z";
 const ROOT = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sim-observer-"));
 const HARNESS_DIR = NodePath.join(ROOT, "harness");
 const SIM_DIR = NodePath.join(HARNESS_DIR, "sim");
-const KNOWN_MODEL = "codex:gpt-5";
+const KNOWN_MODEL = "codex::gpt-5";
 
 const localDay = (iso: string) =>
   DateTime.formatIsoDate(DateTime.setZone(DateTime.makeUnsafe(iso), DateTime.zoneMakeLocal()));
@@ -66,6 +66,8 @@ interface SetupOptions {
   readonly projectWorkspaceRoot?: string;
   readonly hasRecentAttempt?: boolean;
   readonly state?: Partial<SimState>;
+  readonly observedModels?: ReadonlyArray<string>;
+  readonly priorTelemetry?: ReadonlyArray<SimTelemetryEvent>;
 }
 
 const setup = Effect.fnUntraced(function* (options: SetupOptions = {}) {
@@ -113,6 +115,7 @@ const setup = Effect.fnUntraced(function* (options: SetupOptions = {}) {
           return true;
         }),
       recordTelemetry: (event) => Effect.sync(() => void calls.push({ kind: "telemetry", event })),
+      readTelemetry: () => read(options.priorTelemetry ?? []),
       hasRecentAttemptForFile: ({ file, workspaceRoot }) =>
         Effect.sync(() => {
           calls.push({ kind: "hasRecent", file, workspaceRoot });
@@ -124,7 +127,7 @@ const setup = Effect.fnUntraced(function* (options: SetupOptions = {}) {
             ? ({ state: { problems: [], ...options.state }, broken: null } as never)
             : null,
         ),
-      getObservedModels: () => read(new Set([KNOWN_MODEL])),
+      getObservedModels: () => read(new Set(options.observedModels ?? [KNOWN_MODEL])),
     }),
     ServerSettings.layerTest({
       sim: { enabled: options.enabled ?? true, simDir: SIM_DIR, harnessDir: HARNESS_DIR },
@@ -422,9 +425,15 @@ describe("SimObserverReactor", () => {
             sessions: ["cc:native-a"],
           },
         ]);
-        // A native subagent's provider thread is not the thread's context.
+        // A native subagent's provider thread is not the thread's context and does not clobber claudeSession.
         yield* switching.reactor.handle(providerThread("pt-sub", "native-sub"));
         assert.strictEqual(switching.tracks().length, 1);
+        yield* switching.reactor.handle(
+          turnItem("item-compact-2", { type: "compaction", driver: "claudeAgent" }),
+        );
+        assert.deepStrictEqual(switching.resets(), [
+          { kind: "reset", threadId: THREAD_ID, sessions: ["cc:native-a"] },
+        ]);
       }),
   );
 
@@ -626,7 +635,11 @@ describe("SimObserverReactor", () => {
 
   it.effect.each([
     { name: "before the first turn", runs: [], switched: false },
-    { name: "after a turn", runs: [makeRun(RUN_ID, "completed")], switched: true },
+    {
+      name: "when a follow-up run executes on the new model",
+      runs: [makeRun(RUN_ID, "completed")],
+      switched: true,
+    },
   ])("model selection change $name", ({ runs, switched }) =>
     Effect.gen(function* () {
       const { reactor, telemetry } = yield* setup({ runs });
@@ -637,8 +650,25 @@ describe("SimObserverReactor", () => {
           modelSelection: { instanceId: "codex", model: "gpt-5" },
         }),
       );
-      yield* reactor.handle(selectionEvent("claudeAgent", "claude-opus-5-5"));
-      yield* reactor.handle(selectionEvent("claudeAgent", "claude-opus-5-5"));
+      // Picker toggles without executing a run must not emit fake switches.
+      yield* reactor.handle(selectionEvent("claudeAgent", "claude-fable-5-2"));
+      yield* reactor.handle(selectionEvent("codex", "gpt-5"));
+      assert.deepStrictEqual(telemetry(), []);
+
+      if (switched) {
+        yield* reactor.handle(selectionEvent("claudeAgent", "claude-opus-5-5"));
+        assert.deepStrictEqual(telemetry(), []);
+        yield* reactor.handle(
+          runEvent(
+            "run.created",
+            makeRun("run-2", "queued", {
+              ordinal: 2,
+              instanceId: "claudeAgent",
+              model: "claude-opus-5-5",
+            }),
+          ),
+        );
+      }
       assert.deepStrictEqual(
         telemetry(),
         switched
@@ -697,23 +727,52 @@ describe("SimObserverReactor", () => {
     }),
   );
 
-  it.effect("reports a newly observed model once", () =>
-    Effect.gen(function* () {
-      const { reactor, telemetry } = yield* setup();
-      const newModel = { instanceId: "antigravity", model: "gemini-4-argon" };
-      yield* reactor.handle(runEvent("run.updated", makeRun(RUN_ID, "running")));
-      yield* reactor.handle(runEvent("run.updated", makeRun("run-2", "running", newModel)));
-      yield* reactor.handle(runEvent("run.updated", makeRun("run-2", "completed", newModel)));
-      assert.deepStrictEqual(telemetry(), [
-        {
-          ts: OCCURRED_AT,
-          kind: "new_model_observed",
-          threadId: THREAD_ID,
-          providerInstanceId: "antigravity",
-          model: "gemini-4-argon",
-        },
-      ]);
-    }),
+  it.effect(
+    "reports a newly observed model once across restarts and flags a known model on a new harness",
+    () =>
+      Effect.gen(function* () {
+        const { reactor, telemetry } = yield* setup({
+          observedModels: [KNOWN_MODEL, "claudeAgent::claude-opus-5-5", "claude-opus-5-5"],
+          priorTelemetry: [
+            {
+              ts: OCCURRED_AT,
+              kind: "new_model_observed",
+              threadId: THREAD_ID,
+              providerInstanceId: "codex",
+              model: "gpt-6-luna",
+            },
+          ],
+        });
+        const newModel = { instanceId: "antigravity", model: "gemini-4-argon" };
+        const crossHarness = { instanceId: "antigravity", model: "claude-opus-5-5" };
+        yield* reactor.handle(runEvent("run.updated", makeRun(RUN_ID, "running")));
+        // Already seen in prior telemetry before server restart: must not duplicate.
+        yield* reactor.handle(
+          runEvent(
+            "run.updated",
+            makeRun("run-prior", "completed", { instanceId: "codex", model: "gpt-6-luna" }),
+          ),
+        );
+        yield* reactor.handle(runEvent("run.updated", makeRun("run-2", "running", newModel)));
+        yield* reactor.handle(runEvent("run.updated", makeRun("run-2", "completed", newModel)));
+        yield* reactor.handle(runEvent("run.updated", makeRun("run-3", "running", crossHarness)));
+        assert.deepStrictEqual(telemetry(), [
+          {
+            ts: OCCURRED_AT,
+            kind: "new_model_observed",
+            threadId: THREAD_ID,
+            providerInstanceId: "antigravity",
+            model: "gemini-4-argon",
+          },
+          {
+            ts: OCCURRED_AT,
+            kind: "new_model_observed",
+            threadId: THREAD_ID,
+            providerInstanceId: "antigravity",
+            model: "claude-opus-5-5",
+          },
+        ]);
+      }),
   );
 
   it.effect("reports completed review subagents with a bounded excerpt", () =>

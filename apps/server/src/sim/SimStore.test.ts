@@ -5,7 +5,10 @@ import * as NodePath from "node:path";
 
 import { describe, expect, it } from "@effect/vitest";
 import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Schema from "effect/Schema";
+import { vi } from "vite-plus/test";
 
 import {
   classifyHarnessPath,
@@ -15,12 +18,15 @@ import {
   SIM_FORMAT,
   SIM_GENESIS,
   SimServiceError,
+  type SimApplyHarnessChangeRequest,
   type SimCallerContext,
   type SimJournalEvent,
   type SimResolvedPaths,
   type SimWriteRequest,
 } from "./SimContracts.ts";
 import * as SimStore from "./SimStore.ts";
+
+vi.mock("node:fs", { spy: true });
 
 function sandbox() {
   const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-sim-test-"));
@@ -232,6 +238,49 @@ describe("SimStore journal", () => {
       }),
     );
     expect(backfill.problems.join()).toMatch(/a change made today is recorded as it is/);
+  });
+
+  it("fills in what a write leaves unambiguous instead of refusing it", () => {
+    using sb = sandbox();
+    sb.harness("AGENTS.md", `- ${RULE}\n`);
+    recordRule(sb.paths);
+    observe(sb.paths, reviewer, { target: undefined });
+    expect(journal(sb.paths).at(-1)?.data.observation).toMatchObject({ target: "unverified-done" });
+    SimStore.runRead(
+      {
+        paths: sb.paths,
+        loaded: SimStore.loadReadOnly(sb.paths),
+        caller: author,
+        settings: { advisorModelSelection: null },
+        telemetry: [],
+      },
+      { action: "show", ids: ["P1"] },
+    );
+
+    // Two paths of one file, as with symlinked GEMINI.md copies, hold the anchor once.
+    sb.harness("notes/shared.md", "- Name the files you changed.\n");
+    const linked = NodePath.join(sb.paths.homeDir, ".gemini", "GEMINI.md");
+    NodeFS.mkdirSync(NodePath.dirname(linked), { recursive: true });
+    NodeFS.symlinkSync(NodePath.join(sb.paths.harnessDir, "notes", "shared.md"), linked);
+    write(sb.paths, author, {
+      action: "attempt",
+      input: {
+        policy: "P1",
+        action: "add",
+        what: "Rule to name changed files",
+        why: "A report left out a changed file",
+        files: ["~/.claude/notes/shared.md", "~/.gemini/GEMINI.md"],
+        anchor: "Name the files you changed",
+        depends_on: ["model"],
+        predicted: ["changed-file-missing"],
+        expect: "Reports list every changed file",
+      },
+    });
+    const attempt = SimStore.load(sb.paths).state.problems[0]!.attempts.at(-1)!;
+    expect(attempt).toMatchObject({
+      policy: "gpt-5",
+      files: ["~/.claude/notes/shared.md", "~/.gemini/GEMINI.md"],
+    });
   });
 });
 
@@ -486,10 +535,28 @@ describe("SimStore seen tracking", () => {
     expect(SimStore.shownTo(sb.paths, state, scope).get("P1")).toBe("full");
   });
 
-  it("asks a new root cause for the whole record in brief and its closest entries in full", () => {
+  it("asks a new root cause for every name in the index and its closest entries in brief", () => {
     using sb = sandbox();
-    sb.harness("AGENTS.md", `- ${RULE}\n- Always quote the failing build output.\n`);
+    sb.harness(
+      "AGENTS.md",
+      `- ${RULE}\n- Always quote the failing build output.\n- Never force push.\n`,
+    );
     recordRule(sb.paths);
+    read(sb.paths, author);
+    write(sb.paths, author, {
+      action: "attempt",
+      input: {
+        new: "Agents force push shared feature branches without consent",
+        action: "add",
+        what: "Forbid force push",
+        why: "Lost reviewer commits",
+        files: ["~/.claude/AGENTS.md"],
+        anchor: "Never force push.",
+        depends_on: ["user"],
+        predicted: ["force-push-loss"],
+        expect: "No force pushes",
+      },
+    });
     const newCause = () =>
       write(sb.paths, reviewer, {
         action: "attempt",
@@ -507,11 +574,22 @@ describe("SimStore seen tracking", () => {
       });
     const unseen = failure(newCause);
     expect(unseen.code).toBe("seen_required");
-    expect(unseen.problems.join("\n")).toMatch(/read this entry in full first: .*P1/);
-    read(sb.paths, reviewer);
-    expect(failure(newCause).problems.join("\n")).toMatch(/shares words with your change/);
+    expect(unseen.problems.join("\n")).toMatch(/at least in brief first: .*ids P1 and brief/);
+    expect(unseen.problems.join("\n")).toMatch(/every root cause in view first: .*"index"/);
     read(sb.paths, reviewer, ["P1"]);
-    expect(newCause().problemId).toBe("P2");
+    expect(failure(newCause).problems.join("\n")).not.toMatch(/P1/);
+    readIndex(sb.paths, reviewer);
+    write(sb.paths, author, {
+      action: "amend",
+      target: "P2",
+      field: "name",
+      value: "Agents rewrite shared branch history without asking anyone first",
+      reason: "clearer",
+    });
+    // A renamed entry is a different candidate home: its new name must be seen again.
+    expect(failure(newCause).problems.join("\n")).toMatch(/1 of 2 entries not shown/);
+    readIndex(sb.paths, reviewer);
+    expect(newCause().problemId).toBe("P3");
   });
 
   it("voids readings from before a compaction, across reloads and for the native session too", () => {
@@ -1001,5 +1079,190 @@ describe("SimStore lock and file writes", () => {
     NodeFS.mkdirSync(NodePath.join(target, "child"), { recursive: true });
     expect(() => SimStore.writeWhole(target, "content")).toThrow();
     expect(NodeFS.readdirSync(sb.paths.simDir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+});
+
+describe("SimStore apply safety", () => {
+  const QUOTE = "Always quote build errors.";
+
+  /** A1 anchors RULE and A2 anchors QUOTE in AGENTS.md; the author has read the index and P1. */
+  function twoRules() {
+    const sb = sandbox();
+    sb.harness("AGENTS.md", `# Rules\n- ${RULE}\n- ${QUOTE}\n`);
+    recordRule(sb.paths);
+    write(sb.paths, author, {
+      action: "attempt",
+      input: {
+        problem: "P1",
+        action: "add",
+        what: "Quote build errors",
+        why: "Paraphrased errors hid the cause",
+        files: ["~/.claude/AGENTS.md"],
+        anchor: QUOTE,
+        depends_on: ["model"],
+        predicted: ["unverified-done"],
+        expect: "Build errors quoted verbatim",
+      },
+    });
+    SimStore.runRead(
+      {
+        paths: sb.paths,
+        loaded: SimStore.loadReadOnly(sb.paths),
+        caller: author,
+        settings: { advisorModelSelection: null },
+        telemetry: [],
+      },
+      { action: "show", ids: ["P1"] },
+    );
+    return sb;
+  }
+
+  const apply = (
+    sb: ReturnType<typeof sandbox>,
+    request: Omit<SimApplyHarnessChangeRequest, "attempt"> & {
+      readonly attempt?: Partial<SimApplyHarnessChangeRequest["attempt"]>;
+    },
+  ) =>
+    SimStore.runApplyHarnessChange(
+      sb.paths,
+      author,
+      {
+        ...request,
+        attempt: {
+          problem: "P1",
+          action: "add",
+          what: "Add a rule",
+          why: "A guard test",
+          anchor: "Extra rule here.",
+          depends_on: ["model"],
+          predicted: ["unverified-done"],
+          expect: "Holds",
+          ...request.attempt,
+        },
+      },
+      {
+        classify: (absolute) =>
+          classifyHarnessPath(absolute, sb.paths, undefined, { allowTmp: true }),
+      },
+    );
+  const agents = (sb: ReturnType<typeof sandbox>) =>
+    NodeFS.readFileSync(NodePath.join(sb.paths.harnessDir, "AGENTS.md"), "utf8");
+
+  it("refuses a glob instead of creating a file named after the pattern", () => {
+    using sb = twoRules();
+    const err = failure(() =>
+      apply(sb, { file: "~/.claude/*.md", content: "- Extra rule here.\n" }),
+    );
+    expect(err.code).toBe("forbidden_path");
+    expect(NodeFS.existsSync(NodePath.join(sb.paths.harnessDir, "*.md"))).toBe(false);
+  });
+
+  it.skipIf(!symlinksSupported)("refuses a directory and a symlink to a directory", () => {
+    using sb = twoRules();
+    const skills = NodePath.join(sb.paths.harnessDir, "skills");
+    NodeFS.mkdirSync(NodePath.join(skills, "tool"), { recursive: true });
+    NodeFS.symlinkSync(skills, NodePath.join(sb.paths.harnessDir, "agents"));
+    for (const file of ["~/.claude/skills", "~/.claude/agents"]) {
+      expect(failure(() => apply(sb, { file, content: "- Extra rule here.\n" })).code).toBe(
+        "forbidden_path",
+      );
+    }
+    expect(NodeFS.lstatSync(NodePath.join(sb.paths.harnessDir, "agents")).isSymbolicLink()).toBe(
+      true,
+    );
+  });
+
+  it.skipIf(!symlinksSupported)("fails on a dangling symlink and leaves the link in place", () => {
+    using sb = twoRules();
+    const link = NodePath.join(sb.paths.harnessDir, "notes", "dangling.md");
+    NodeFS.symlinkSync(NodePath.join(sb.paths.harnessDir, "notes", "missing.md"), link);
+    const err = failure(() =>
+      apply(sb, { file: "~/.claude/notes/dangling.md", content: "- Extra rule here.\n" }),
+    );
+    expect(err.code).toBe("io");
+    expect(NodeFS.lstatSync(link).isSymbolicLink()).toBe(true);
+  });
+
+  // chmod cannot make a file unreadable for root or on Windows.
+  it.skipIf(process.getuid?.() === 0 || HostProcess.Platform.defaultValue() === "win32")(
+    "fails on an unreadable file instead of overwriting it as if it were missing",
+    () => {
+      using sb = twoRules();
+      const locked = NodePath.join(sb.paths.harnessDir, "notes", "locked.md");
+      NodeFS.writeFileSync(locked, "original content\n");
+      NodeFS.chmodSync(locked, 0o000);
+      try {
+        const err = failure(() =>
+          apply(sb, { file: "~/.claude/notes/locked.md", content: "- Extra rule here.\n" }),
+        );
+        expect(err.code).toBe("io");
+      } finally {
+        NodeFS.chmodSync(locked, 0o644);
+      }
+      expect(NodeFS.readFileSync(locked, "utf8")).toBe("original content\n");
+    },
+  );
+
+  it("refuses a replacement mixed with content", () => {
+    using sb = twoRules();
+    const before = agents(sb);
+    const err = failure(() =>
+      apply(sb, {
+        file: "~/.claude/AGENTS.md",
+        oldText: QUOTE,
+        newText: `${QUOTE}\n- Extra rule here.`,
+        content: "- Extra rule here.\n",
+      }),
+    );
+    expect(err.code).toBe("validation");
+    expect(agents(sb)).toBe(before);
+  });
+
+  it("refuses an edit that removes another live rule's anchor, also in a dry run", () => {
+    using sb = twoRules();
+    const before = agents(sb);
+    const rewrite = { file: "~/.claude/AGENTS.md", oldText: QUOTE, newText: "Extra rule here." };
+    for (const dryRun of [true, false]) {
+      const err = failure(() => apply(sb, { ...rewrite, dryRun }));
+      expect(err.code).toBe("drift");
+      expect(err.problems.join("\n")).toContain("DRIFT A2");
+    }
+    expect(agents(sb)).toBe(before);
+
+    const revised = apply(sb, { ...rewrite, attempt: { action: "revise", supersedes: ["A2"] } });
+    expect(revised.result.attemptId).toBe("A3");
+    expect(agents(sb)).toContain("Extra rule here.");
+  });
+
+  it("does not overwrite an edit another tool made while the change was prepared", async () => {
+    const actual = await vi.importActual<typeof NodeFS>("node:fs");
+    using sb = twoRules();
+    const agentsPath = NodePath.join(sb.paths.harnessDir, "AGENTS.md");
+    const concurrent = `${agents(sb)}- Rule another tool added meanwhile.\n`;
+    const read = vi.mocked(NodeFS.readFileSync);
+    let raced = false;
+    // The seen logs are read while the attempt is prepared, after the harness file was read.
+    read.mockImplementation(((file: NodeFS.PathOrFileDescriptor, options?: unknown) => {
+      if (!raced && String(file).startsWith(sb.paths.seenDir)) {
+        raced = true;
+        actual.writeFileSync(agentsPath, concurrent);
+      }
+      return actual.readFileSync(file, options as never);
+    }) as typeof NodeFS.readFileSync);
+    try {
+      const err = failure(() =>
+        apply(sb, {
+          file: "~/.claude/AGENTS.md",
+          oldText: `- ${QUOTE}\n`,
+          newText: `- ${QUOTE}\n- Extra rule here.\n`,
+        }),
+      );
+      expect(raced).toBe(true);
+      expect(err.code).toBe("drift");
+    } finally {
+      read.mockRestore();
+    }
+    expect(NodeFS.readFileSync(agentsPath, "utf8")).toBe(concurrent);
+    expect(journal(sb.paths)).toHaveLength(2);
   });
 });

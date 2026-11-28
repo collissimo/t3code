@@ -227,7 +227,8 @@ epochs per thread). Nothing lives in SQLite, so the fork adds no database migrat
 - The MCP tools `sim_read`, `sim_write` and `sim_apply_harness_change` work in every provider. The
   server takes the caller from `McpInvocationContext`, never from tool arguments, and refuses a
   write or harness edit until the same thread has read `index` or `by_file` (plus the relevant
-  entries) in its current context epoch. `sim_apply_harness_change` edits one harness file inside
+  entries) in its current context epoch. A new root cause needs every `index` page and the closest
+  entries in brief; standalone `sim.mjs` still asks for every entry in brief. `sim_apply_harness_change` edits one harness file inside
   the configured `harnessDir` (following existing dotfiles symlinks in place while preserving file
   modes) or the thread's workspace and records the attempt in one step; live edits require a
   `full-access` thread in `default` mode, while `dryRun` previews the diff in any mode. No
@@ -240,6 +241,9 @@ epochs per thread). Nothing lives in SQLite, so the fork adds no database migrat
   project, plus a short guide to the SIM tools, as thread instructions. The text is frozen in memory
   per context epoch, so prompt caches stay warm, and split under Codex's 4,000-byte limit per entry.
   Claude Code reads `~/.claude/AGENTS.md` itself, so T3 injects no SIM sections into Claude turns.
+  A rule file another provider's CLI loads by itself (Antigravity's `~/.gemini/AGENTS.md` and
+  `GEMINI.md`, Codex's `~/.codex/AGENTS.md`), linked or copied from a SIM rule file, is not
+  injected a second time; the guide still is.
   ACP passes `threadInstructions` through for this, which also gives ACP threads orchestrator mode.
 - `SimObserverReactor` watches every thread while the server runs. A compaction, a context
   handoff or a new provider conversation (`/clear`, fresh context, or provider switch, tracked in

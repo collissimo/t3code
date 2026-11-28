@@ -12,6 +12,7 @@ import {
   type SimObservation,
   type SimProblem,
   type SimResult,
+  type SimSource,
   type SimState,
 } from "./SimContracts.ts";
 
@@ -22,6 +23,12 @@ const MAX_HOTSPOT_ROWS = 20;
 const MIN_SUBSTRING_LENGTH = 3;
 const UNSPECIFIED = "unspecified";
 const FILTER = /^(status|file|model|harness):(.+)$/i;
+// Outcomes seen in real sessions, as opposed to probes the reporting agent set up (sandbox tests, own judgement).
+const REAL_WORK_SOURCES: ReadonlySet<SimSource> = new Set(["user", "log"]);
+const REAL_WORK = "real work (user, log)";
+const PROBE = "probe (test, self)";
+const evidenceKind = (obs: SimObservation) =>
+  REAL_WORK_SOURCES.has(obs.source) ? REAL_WORK : PROBE;
 
 export const VALID_STATUS_FILTERS: ReadonlyArray<string> = [
   "open",
@@ -351,8 +358,18 @@ interface SimUnconfirmedFix {
   readonly date: string;
 }
 
+interface SimRealWorkCoverage {
+  readonly settled: number;
+  readonly failed: number;
+  readonly otherwise: number;
+  readonly probesOnly: number;
+  readonly none: number;
+}
+
 interface SimStatsReport {
   readonly totals: SimStatsTotals;
+  readonly realWork: SimRealWorkCoverage;
+  readonly byEvidence: ReadonlyArray<SimStatsRow>;
   readonly byPolicy: ReadonlyArray<SimStatsRow>;
   readonly byHarness: ReadonlyArray<SimStatsRow>;
   readonly missedLive: ReadonlyArray<SimMissedRule>;
@@ -427,6 +444,17 @@ export function buildSimStats(state: SimState, options: SimStatsOptions): SimSta
     .filter((item) => item.attempts >= 2)
     .sort((a, b) => b.attempts - a.attempts);
 
+  const realWork = { settled: 0, failed: 0, otherwise: 0, probesOnly: 0, none: 0 };
+  for (const { attempt } of live) {
+    const seen = standing(attempt);
+    const real = seen.filter((obs) => evidenceKind(obs) === REAL_WORK);
+    if (real.some((obs) => SIM_FAILURE_RESULTS.has(obs.result))) realWork.failed += 1;
+    else if (real.some((obs) => settlesFix(attempt, obs))) realWork.settled += 1;
+    else if (real.length) realWork.otherwise += 1;
+    else if (seen.length) realWork.probesOnly += 1;
+    else realWork.none += 1;
+  }
+
   return {
     totals: {
       problems: state.problems.length,
@@ -444,6 +472,11 @@ export function buildSimStats(state: SimState, options: SimStatsOptions): SimSta
       events: state.events,
       ...counts,
     },
+    realWork,
+    byEvidence: groupRows(
+      live.flatMap(({ attempt }) => [...new Set(standing(attempt).map(evidenceKind))]),
+      outcomes.map((item) => ({ name: evidenceKind(item.obs), outcome: item.outcome })),
+    ),
     byPolicy: groupRows(
       live.map(({ attempt }) => attempt.policy),
       outcomes.map((item) => ({ name: item.obs.policy, outcome: item.outcome })),
@@ -518,6 +551,7 @@ function renderList<T>(items: ReadonlyArray<T>, line: (item: T) => string): Arra
 
 export function renderSimStats(report: SimStatsReport): string {
   const t = report.totals;
+  const r = report.realWork;
   const lines = [
     "# SIM scorecard",
     "",
@@ -525,11 +559,15 @@ export function renderSimStats(report: SimStatsReport): string {
     `- ${pluralize(t.problems, "problem")}, ${pluralize(t.attempts, "attempt")}: ${t.accepted} accepted, ${t.rejected} rejected, ${t.unanswered} unanswered, ${t.retracted} retracted`,
     `- ${pluralize(t.liveRules, "live rule")}, ${t.openPredictions} open predictions, ${pluralize(t.events, "journal event")}`,
     `- Outcomes: ${t.fixed} fixed, ${t.unconfirmed} unconfirmed fix reports, ${t.missed} missed, ${t.regressed} regressed, ${t.misfired} misfired, ${t.inconclusive} inconclusive, ${t.kept} kept`,
+    `- Live rules judged in real work (user, log): ${r.failed} with a failure, ${r.settled} fixed by another session, ${r.otherwise} other outcome; ${r.probesOnly} only by probes (test, self), ${r.none} no outcome`,
     ...(report.indexTokens === undefined && report.fullTokens === undefined
       ? []
       : [
           `- Token budget: index ${report.indexTokens ?? "n/a"}, full ${report.fullTokens ?? "n/a"}`,
         ]),
+    "",
+    "## By Evidence",
+    ...renderRows(report.byEvidence),
     "",
     "## By Model",
     ...renderRows(report.byPolicy),

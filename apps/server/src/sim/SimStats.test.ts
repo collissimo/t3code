@@ -293,6 +293,37 @@ describe("buildSimStats", () => {
   });
 });
 
+describe("buildSimStats real-work split", () => {
+  it("keeps probe-only fixes out of the real-work count and lets a real failure outweigh a later real fix", () => {
+    const stats = buildSimStats(
+      simState([
+        problem("P", "Split", [
+          attempt("PROBE", { observations: [observation("fixed")] }),
+          attempt("REAL", { observations: [observation("fixed", { source: "log" })] }),
+          attempt("BOTH", {
+            observations: [
+              observation("missed", { source: "user" }),
+              observation("fixed", { source: "log" }),
+            ],
+          }),
+          attempt("NONE"),
+        ]),
+      ]),
+      { nowMs: NOW },
+    );
+    assert.deepStrictEqual(stats.realWork, {
+      settled: 1,
+      failed: 1,
+      otherwise: 0,
+      probesOnly: 1,
+      none: 1,
+    });
+    const probe = stats.byEvidence.find((row) => row.name.startsWith("probe"));
+    assert.strictEqual(probe?.fixed, 1);
+    assert.strictEqual(probe?.liveRules, 1);
+  });
+});
+
 describe("buildSimStats hotspots", () => {
   it("flags a problem only when two of its attempts failed", () => {
     const failed = (id: string, result: SimResult) =>

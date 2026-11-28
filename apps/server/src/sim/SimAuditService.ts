@@ -23,6 +23,7 @@ import {
   harnessTargetCovers,
   clipText,
   localIsoDay,
+  standing,
   type SimAuditOptions,
   type SimAuditReport,
   type SimCallerContext,
@@ -48,6 +49,7 @@ const CHUNK = 400;
 const INSPECT_LINES = 200;
 const MAX_FORK_HOPS = 16;
 const AUDIT_MARKER = "[SIM-AUDIT]";
+const OPEN_PREDICTIONS_SHOWN = 10;
 
 const SKIP_USER_PREFIXES = [
   "<task-notification>",
@@ -59,7 +61,10 @@ const SKIP_USER_PREFIXES = [
   "Delegated task node:",
   "Context handoff (",
   "Note: the T3 server restarted",
+  "[T3 Code: the agent in T3 thread",
 ];
+
+const isHumanUserMessage = (payload: Data): boolean => str(payload.createdBy) !== "agent";
 
 // Bilingual cues for follow-up corrections (turn >= 2): a pre-filter; the audit agent reads context.
 const FOLLOWUP_CORRECTION_RE =
@@ -173,11 +178,13 @@ interface FlaggedSession {
 interface ClaudeTranscript {
   readonly sessionId: string;
   readonly project: string;
+  readonly cwd: string | null;
   readonly model: string;
   readonly lastTs: string | null;
   readonly userTurns: number;
   readonly isAuditSelf: boolean;
   readonly harnessEdits: ReadonlyMap<string, string | null>;
+  readonly recordEdits: ReadonlySet<string>;
   readonly flags: ReadonlyArray<Flag>;
 }
 
@@ -199,7 +206,7 @@ function parseTranscript(
   filePath: string,
   dirName: string,
   sinceMs: number,
-  isHarness: (file: string, cwd: string | null) => boolean,
+  classifyFile: (file: string, cwd: string | null) => "harness" | "record" | null,
 ): ClaudeTranscript | null {
   let raw: string;
   try {
@@ -207,10 +214,31 @@ function parseTranscript(
   } catch {
     return null;
   }
-  const users: Array<{ turn: number; ts: string | null; text: string }> = [];
-  const edits = new Map<string, string | null>();
-  const models = new Map<string, number>();
+  const rows: Array<Data> = [];
   let cwd: string | null = null;
+  const erroredToolUseIds = new Set<string>();
+  for (const line of raw.split("\n")) {
+    if (!line) continue;
+    const row = parseJson(line);
+    if (!Object.keys(row).length) continue;
+    rows.push(row);
+    if (!cwd && str(row.cwd)) cwd = str(row.cwd) ?? null;
+    if (row.type === "user" && !row.isSidechain) {
+      const content = record(row.message).content;
+      if (Array.isArray(content)) {
+        for (const block of content.map(record)) {
+          if (block.type === "tool_result" && block.is_error === true) {
+            const toolUseId = str(block.tool_use_id);
+            if (toolUseId) erroredToolUseIds.add(toolUseId);
+          }
+        }
+      }
+    }
+  }
+  const users: Array<{ turn: number; ts: string | null; text: string }> = [];
+  const harnessEdits = new Map<string, string | null>();
+  const recordEdits = new Set<string>();
+  const models = new Map<string, number>();
   let lastTs: string | null = null;
   let isAuditSelf = false;
   const inWindow = (ts: unknown) => {
@@ -218,11 +246,12 @@ function parseTranscript(
     const ms = Date.parse(ts);
     return !Number.isFinite(ms) || ms >= sinceMs;
   };
-  for (const line of raw.split("\n")) {
-    if (!line) continue;
-    const row = parseJson(line);
-    if (!Object.keys(row).length) continue;
-    if (!cwd && str(row.cwd)) cwd = str(row.cwd) ?? null;
+  const noteTarget = (file: string, ts: string | undefined) => {
+    const kind = classifyFile(file, cwd);
+    if (kind === "harness") noteLatest(harnessEdits, file, ts);
+    else if (kind === "record") recordEdits.add(file);
+  };
+  for (const row of rows) {
     const ts = str(row.timestamp);
     if (ts && (!lastTs || ts > lastTs)) lastTs = ts;
     const message = record(row.message);
@@ -240,14 +269,16 @@ function parseTranscript(
           if (block.type !== "tool_use") continue;
           const input = record(block.input);
           if (["Write", "Edit", "MultiEdit"].includes(String(block.name))) {
+            const toolUseId = str(block.id);
+            if (toolUseId && erroredToolUseIds.has(toolUseId)) continue;
             const file = str(input.file_path);
-            if (file && isHarness(file, cwd)) noteLatest(edits, file, ts);
+            if (file) noteTarget(file, ts);
           } else if (block.name === "Bash") {
             for (const file of detectShellWriteTargets(
               String(input.command ?? ""),
               cwd ?? undefined,
             ))
-              if (isHarness(file, cwd)) noteLatest(edits, file, ts);
+              noteTarget(file, ts);
           }
         }
       }
@@ -267,11 +298,13 @@ function parseTranscript(
   return {
     sessionId: NodePath.basename(filePath, ".jsonl"),
     project: inferProject(cwd, dirName),
+    cwd,
     model,
     lastTs,
     userTurns: users.length,
     isAuditSelf,
-    harnessEdits: edits,
+    harnessEdits,
+    recordEdits,
     flags,
   };
 }
@@ -322,7 +355,7 @@ function scanClaudeLogs(
   paths: SimResolvedPaths,
   sinceMs: number,
   excludeSessions: ReadonlySet<string>,
-  isHarness: (file: string, cwd: string | null) => boolean,
+  classifyFile: (file: string, cwd: string | null) => "harness" | "record" | null,
 ) {
   const transcripts: Array<ClaudeTranscript> = [];
   let excludedSelf = 0;
@@ -348,7 +381,7 @@ function scanClaudeLogs(
           excludedSelf += 1;
           continue;
         }
-        const parsed = parseTranscript(filePath, dir, sinceMs, isHarness);
+        const parsed = parseTranscript(filePath, dir, sinceMs, classifyFile);
         if (!parsed || parsed.userTurns === 0) continue;
         if (parsed.isAuditSelf) {
           excludedSelf += 1;
@@ -480,6 +513,7 @@ interface TurnItemRow {
   readonly thread_id: string;
   readonly run_id: string | null;
   readonly type: string;
+  readonly status: string;
   readonly updated_at: string;
   readonly ordinal: number;
   readonly payload_json: string;
@@ -507,9 +541,12 @@ interface RunInfo {
   readonly ordinal: number;
   readonly status: string;
   readonly requestedAt: string;
+  readonly completedAt: string | null;
+  readonly checkpointId: string | undefined;
   readonly provider: string;
   readonly model: string;
   readonly userMessageId: string | undefined;
+  readonly isContinuation: boolean;
 }
 
 const runInfo = (row: RunRow): RunInfo => {
@@ -520,9 +557,14 @@ const runInfo = (row: RunRow): RunInfo => {
     ordinal: row.ordinal,
     status: row.status,
     requestedAt: row.requested_at,
+    completedAt: row.completed_at,
+    checkpointId: str(payload.checkpointId),
     provider: str(payload.providerInstanceId) ?? str(selection.instanceId) ?? row.provider,
     model: str(selection.model) ?? "unknown",
     userMessageId: str(payload.userMessageId),
+    isContinuation: Boolean(
+      payload.restartContinuationOfRunId || payload.usageLimitContinuationOfRunId,
+    ),
   };
 };
 
@@ -608,6 +650,42 @@ const make = Effect.gen(function* () {
     query: (chunk: ReadonlyArray<string>) => Effect.Effect<ReadonlyArray<A>, E>,
   ) => Effect.forEach(chunks(ids), query).pipe(Effect.map((parts) => parts.flat()));
 
+  const readEvents = Effect.fn("SimAuditService.readEvents")(function* (
+    tables: ReadonlySet<string>,
+    threadIds: ReadonlyArray<string>,
+    sinceIso?: string,
+  ) {
+    const sinceClause = sinceIso !== undefined ? sql`AND occurred_at >= ${sinceIso}` : sql``;
+    const v1Events = tables.has("orchestration_events")
+      ? yield* byThreads(
+          threadIds,
+          (chunk) => sql<EventRow>`
+          SELECT stream_id AS thread_id, json_extract(metadata_json, '$.runId') AS run_id, event_type, occurred_at, payload_json
+          FROM orchestration_events
+          WHERE aggregate_kind = 'thread'
+            AND application_event_version = 2
+            AND stream_id IN ${sql.in(chunk)}
+            AND event_type IN ${sql.in(AUDIT_EVENT_TYPES)}
+            ${sinceClause}
+          ORDER BY sequence`,
+        )
+      : [];
+    const v2Events = tables.has("orchestration_v2_events")
+      ? yield* byThreads(
+          threadIds,
+          (chunk) => sql<EventRow>`
+          SELECT thread_id, run_id, event_type, occurred_at, payload_json
+          FROM orchestration_v2_events
+          WHERE thread_id IN ${sql.in(chunk)} AND event_type IN ${sql.in(AUDIT_EVENT_TYPES)}
+            ${sinceClause}
+          ORDER BY sequence`,
+        )
+      : [];
+    return [...v1Events, ...v2Events].toSorted((a, b) =>
+      a.occurred_at.localeCompare(b.occurred_at),
+    );
+  });
+
   const readDatabase = Effect.fn("SimAuditService.readDatabase")(function* (
     sinceIso: string,
     forkCandidateIds: ReadonlyArray<string>,
@@ -647,24 +725,14 @@ const make = Effect.gen(function* () {
       ? yield* byThreads(
           ids,
           (chunk) => sql<TurnItemRow>`
-          SELECT thread_id, run_id, type, updated_at, ordinal, payload_json
+          SELECT thread_id, run_id, type, status, updated_at, ordinal, payload_json
           FROM orchestration_v2_projection_turn_items
           WHERE thread_id IN ${sql.in(chunk)} AND type IN ('file_change', 'command_execution')
             AND updated_at >= ${sinceIso}
           ORDER BY thread_id, ordinal`,
         )
       : [];
-    const events = has("orchestration_v2_events")
-      ? yield* byThreads(
-          ids,
-          (chunk) => sql<EventRow>`
-          SELECT thread_id, run_id, event_type, occurred_at, payload_json
-          FROM orchestration_v2_events
-          WHERE thread_id IN ${sql.in(chunk)} AND event_type IN ${sql.in(AUDIT_EVENT_TYPES)}
-            AND occurred_at >= ${sinceIso}
-          ORDER BY sequence`,
-        )
-      : [];
+    const events = yield* readEvents(tables, ids, sinceIso);
     const projects = has("projection_projects")
       ? yield* sql<ProjectRow>`SELECT project_id, title, workspace_root FROM projection_projects`
       : [];
@@ -792,17 +860,12 @@ const make = Effect.gen(function* () {
         : [];
       const items = tables.has("orchestration_v2_projection_turn_items")
         ? yield* sql<TurnItemRow>`
-              SELECT thread_id, run_id, type, updated_at, ordinal, payload_json
+              SELECT thread_id, run_id, type, status, updated_at, ordinal, payload_json
               FROM orchestration_v2_projection_turn_items
               WHERE thread_id = ${id} AND type IN ('file_change', 'command_execution', 'dynamic_tool', 'subagent')
               ORDER BY ordinal`
         : [];
-      const events = tables.has("orchestration_v2_events")
-        ? yield* sql<EventRow>`
-              SELECT thread_id, run_id, event_type, occurred_at, payload_json
-              FROM orchestration_v2_events
-              WHERE thread_id = ${id} AND event_type IN ${sql.in(AUDIT_EVENT_TYPES)} ORDER BY sequence`
-        : [];
+      const events = yield* readEvents(tables, [id]);
       return { matches, thread, runs, messages, items, events };
     });
     const found = yield* read.pipe(NodeSqliteClient.readOnly, Effect.mapError(ioError));
@@ -880,6 +943,7 @@ interface Switch {
   readonly to: string;
 }
 interface Interrupt {
+  readonly kind: "interrupted" | "steer";
   readonly threadId: string;
   readonly interruptedRunId: string;
   readonly followup: string;
@@ -926,6 +990,9 @@ function buildReport(input: ReportInput): SimAuditReport {
   const freshModels = new Map<string, { providerInstanceId: string; model: string }>();
   const ownThreads = new Set<string>(caller.threadId ? [caller.threadId] : []);
   const ownChildren = new Set<string>();
+  const delegatedThreads = new Set<string>();
+  const continuationRunIds = new Set<string>();
+  const rolledBackCandidates: Array<{ threadId: string; checkpointId: string; date: string }> = [];
   let threadsScanned = 0;
   let excludedSelf = 0;
 
@@ -968,14 +1035,19 @@ function buildReport(input: ReportInput): SimAuditReport {
       continue;
     }
     const messages = messagesBy.get(thread.thread_id) ?? [];
-    const users = messages
+    const allUsers = messages
       .filter((row) => row.role === "user")
-      .map((row) => ({ row, text: extractUserText(parseJson(row.payload_json).text) }))
+      .map((row) => {
+        const msgPayload = parseJson(row.payload_json);
+        return { row, payload: msgPayload, text: extractUserText(msgPayload.text) };
+      })
       .filter((entry) => entry.text);
+    const users = allUsers.filter((entry) => isHumanUserMessage(entry.payload));
     if (
       !isOwnChild &&
-      (thread.title.includes(AUDIT_MARKER) || users[0]?.text.includes(AUDIT_MARKER))
+      (thread.title.includes(AUDIT_MARKER) || allUsers[0]?.text.includes(AUDIT_MARKER))
     ) {
+      ownThreads.add(thread.thread_id);
       excludedSelf += 1;
       continue;
     }
@@ -992,6 +1064,12 @@ function buildReport(input: ReportInput): SimAuditReport {
     const recordFiles = new Set<string>();
     for (const item of itemsBy.get(thread.thread_id) ?? []) {
       const itemPayload = parseJson(item.payload_json);
+      // Failed commands still ran earlier writes; skip only never-executed tools and failed patches.
+      if (
+        itemPayload.toolNonExecutionKind ||
+        (item.type === "file_change" && (item.status === "failed" || item.status === "cancelled"))
+      )
+        continue;
       const changePaths = Array.isArray(itemPayload.changes)
         ? itemPayload.changes.map((entry) => str(record(entry).path))
         : [];
@@ -1037,6 +1115,7 @@ function buildReport(input: ReportInput): SimAuditReport {
 
     threadsScanned += 1;
     const delegated = isDelegatedThread(thread.thread_id, payload, lineage);
+    if (delegated) delegatedThreads.add(thread.thread_id);
 
     const flags = delegated
       ? []
@@ -1058,8 +1137,10 @@ function buildReport(input: ReportInput): SimAuditReport {
       });
     }
 
-    for (const run of runs)
+    for (const run of runs) {
+      if (run.isContinuation) continuationRunIds.add(run.runId);
       if (Date.parse(run.requestedAt) >= sinceMs) noteModel(run.provider, run.model);
+    }
     for (let i = 1; i < runs.length; i += 1) {
       const before = runs[i - 1]!;
       const after = runs[i]!;
@@ -1068,14 +1149,31 @@ function buildReport(input: ReportInput): SimAuditReport {
       const to = `${after.provider}/${after.model}`;
       if (from !== to)
         switches.set(`${thread.thread_id}|${from}|${to}`, { threadId: thread.thread_id, from, to });
-      if (before.status === "interrupted") {
+      if (!delegated && !after.isContinuation && before.status === "interrupted") {
         const followup =
           users.find((entry) => entry.row.message_id === after.userMessageId)?.text ?? "";
         interrupts.set(before.runId, {
+          kind: "interrupted",
           threadId: thread.thread_id,
           interruptedRunId: before.runId,
           followup: squashText(followup, 160),
           model: `${before.provider}/${before.model}`,
+        });
+      }
+    }
+    if (!delegated) {
+      const runsById = new Map(runs.map((run) => [run.runId, run]));
+      for (const entry of users) {
+        const run = entry.row.run_id ? runsById.get(entry.row.run_id) : undefined;
+        if (!run?.userMessageId || run.status === "interrupted") continue;
+        if (entry.row.message_id === run.userMessageId) continue;
+        if (Date.parse(entry.row.created_at) < sinceMs) continue;
+        interrupts.set(`steer:${entry.row.message_id}`, {
+          kind: "steer",
+          threadId: thread.thread_id,
+          interruptedRunId: run.runId,
+          followup: squashText(entry.text, 160),
+          model: `${run.provider}/${run.model}`,
         });
       }
     }
@@ -1105,8 +1203,18 @@ function buildReport(input: ReportInput): SimAuditReport {
           });
       }
     }
+    for (const run of runs) {
+      if (run.status !== "rolled_back") continue;
+      const at = run.completedAt ?? run.requestedAt;
+      if (Date.parse(at) < sinceMs) continue;
+      rolledBackCandidates.push({
+        threadId: thread.thread_id,
+        checkpointId: run.checkpointId ?? run.runId,
+        date: at.slice(0, 10),
+      });
+    }
 
-    if (delegated && isCodeReviewTask(thread.title, users[0]?.text)) {
+    if (delegated && isCodeReviewTask(thread.title, allUsers[0]?.text)) {
       const lastAssistant = [...messages].reverse().find((row) => row.role === "assistant");
       reviews.set(thread.thread_id, {
         threadId: thread.thread_id,
@@ -1168,9 +1276,16 @@ function buildReport(input: ReportInput): SimAuditReport {
         break;
       }
       case "interrupted_with_steer": {
+        if (
+          delegatedThreads.has(event.threadId) ||
+          (event.followupRunId && continuationRunIds.has(event.followupRunId))
+        ) {
+          break;
+        }
         const key = event.interruptedRunId ?? `${event.threadId}|${event.ts}`;
         if (!interrupts.has(key)) {
           interrupts.set(key, {
+            kind: "interrupted",
             threadId: event.threadId,
             interruptedRunId: key,
             followup: squashText(event.reason ?? "", 160),
@@ -1196,9 +1311,17 @@ function buildReport(input: ReportInput): SimAuditReport {
       }
     }
   }
+  for (const candidate of rolledBackCandidates) {
+    const hasRollbackOnDay = [...rollbacks.values()].some(
+      (existing) => existing.threadId === candidate.threadId && existing.date === candidate.date,
+    );
+    if (!hasRollbackOnDay) {
+      rollbacks.set(`${candidate.threadId}|${candidate.checkpointId}`, candidate);
+    }
+  }
 
   let claudeSessionsScanned = 0;
-  let simGateLog: GateLog | null = null;
+  let gateLogs: ReadonlyArray<{ readonly name: string; readonly log: GateLog }> | null = null;
   if (input.options.includeClaudeLogs !== false) {
     const exclude = new Set([
       ...[caller.sessionId, caller.alsoSessionId]
@@ -1206,14 +1329,18 @@ function buildReport(input: ReportInput): SimAuditReport {
         .map(bare),
       ...allT3ClaudeNativeIds,
     ]);
-    const scan = scanClaudeLogs(paths, sinceMs, exclude, (file, cwd) => kindOf(file, cwd) !== null);
+    const scan = scanClaudeLogs(paths, sinceMs, exclude, kindOf);
     excludedSelf += scan.excludedSelf;
     claudeSessionsScanned = scan.transcripts.length;
     for (const transcript of scan.transcripts) {
       const date = (transcript.lastTs ?? new Date(sinceMs).toISOString()).slice(0, 10);
+      const callerCtx: SimCallerContext = {
+        sessionId: "",
+        ...(transcript.cwd ? { workspaceRoot: transcript.cwd } : {}),
+      };
       const files = new Map<string, string | null>();
       for (const [file, ts] of transcript.harnessEdits) {
-        noteLatest(files, SimStore.resolveCallerFile(file, { sessionId: "" }, paths), ts);
+        noteLatest(files, SimStore.resolveCallerFile(file, callerCtx, paths), ts);
       }
       addHarnessEdits(
         {
@@ -1226,6 +1353,24 @@ function buildReport(input: ReportInput): SimAuditReport {
         files,
         [transcript.sessionId],
       );
+      if (transcript.recordEdits.size) {
+        edits.push({
+          source: "claude",
+          session: transcript.sessionId,
+          date,
+          provider: "claudeAgent",
+          model: transcript.model,
+          files: [
+            ...new Set(
+              [...transcript.recordEdits].map((file) =>
+                SimStore.resolveCallerFile(file, callerCtx, paths),
+              ),
+            ),
+          ],
+          record: true,
+          recorded: false,
+        });
+      }
       if (transcript.flags.length) {
         flagged.push({
           source: "claude",
@@ -1239,7 +1384,16 @@ function buildReport(input: ReportInput): SimAuditReport {
         });
       }
     }
-    simGateLog = readGateLog(NodePath.join(paths.harnessDir, "state", "sim-gate.log"), sinceMs);
+    gateLogs = [
+      {
+        name: "sim-gate.log",
+        log: readGateLog(NodePath.join(paths.harnessDir, "state", "sim-gate.log"), sinceMs),
+      },
+      {
+        name: "verify-gate.log",
+        log: readGateLog(NodePath.join(paths.harnessDir, "state", "verify-gate.log"), sinceMs),
+      },
+    ];
   }
 
   // Detect standing fixed observations recorded by a fork/side-chat via CLI sim.mjs (which lacks lineage awareness).
@@ -1304,22 +1458,61 @@ function buildReport(input: ReportInput): SimAuditReport {
   );
   const problemOf = (attemptId: string) => attemptToProblem.get(attemptId) ?? "?";
   const newModels = [...freshModels.values()];
+  const canonicalTelemetryFile = (file: string) =>
+    SimStore.resolveCallerFile(file, { sessionId: "" }, paths);
+  const isRecordedInEdits = (threadId: string, file: string) => {
+    const canonical = canonicalTelemetryFile(file);
+    return edits.some(
+      (edit) =>
+        !edit.record &&
+        edit.recorded &&
+        edit.session === threadId &&
+        (edit.files.includes(file) || edit.files.includes(canonical)),
+    );
+  };
+  const filteredTelemetry: Array<SimTelemetryEvent> = [];
+  const telemetryUnrecordedKeys = new Set<string>();
+  for (const event of telemetry) {
+    if (event.kind !== "unrecorded_harness_edit") {
+      filteredTelemetry.push(event);
+      continue;
+    }
+    const remaining = event.files.filter((file) => !isRecordedInEdits(event.threadId, file));
+    if (remaining.length === 0) continue;
+    for (const file of remaining) {
+      telemetryUnrecordedKeys.add(`${event.threadId}\u0000${canonicalTelemetryFile(file)}`);
+    }
+    filteredTelemetry.push(
+      remaining.length === event.files.length ? event : { ...event, files: remaining },
+    );
+  }
+  const syntheticUnrecorded: Array<SimTelemetryEvent> = [];
+  for (const edit of edits) {
+    if (edit.record || edit.recorded || edit.source !== "t3") continue;
+    const unseen = edit.files.filter(
+      (file) =>
+        !telemetryUnrecordedKeys.has(`${edit.session}\u0000${canonicalTelemetryFile(file)}`),
+    );
+    if (unseen.length === 0) continue;
+    for (const file of unseen) {
+      telemetryUnrecordedKeys.add(`${edit.session}\u0000${canonicalTelemetryFile(file)}`);
+    }
+    syntheticUnrecorded.push({
+      ts: `${edit.date}T00:00:00.000Z`,
+      kind: "unrecorded_harness_edit",
+      threadId: edit.session,
+      files: unseen,
+    });
+  }
   const escalationTelemetry: Array<SimTelemetryEvent> = [
-    ...telemetry,
+    ...filteredTelemetry,
     ...newModels.map((item) => ({
       ts: new Date(sinceMs).toISOString(),
       kind: "new_model_observed" as const,
       providerInstanceId: item.providerInstanceId,
       model: item.model,
     })),
-    ...edits
-      .filter((edit) => !edit.record && !edit.recorded && edit.source === "t3")
-      .map((edit) => ({
-        ts: `${edit.date}T00:00:00.000Z`,
-        kind: "unrecorded_harness_edit" as const,
-        threadId: edit.session,
-        files: edit.files,
-      })),
+    ...syntheticUnrecorded,
   ];
   const advisorEscalation = SimStore.buildAdvisorEscalation(
     state,
@@ -1371,7 +1564,9 @@ function buildReport(input: ReportInput): SimAuditReport {
     out.push(`  SWITCH ${item.threadId}: ${item.from} -> ${item.to}`);
   for (const item of [...interrupts.values()].slice(0, limit)) {
     out.push(
-      `  INTERRUPTED ${item.threadId} [${item.model}]${item.followup ? `, then: "${item.followup}"` : ""}`,
+      item.kind === "steer"
+        ? `  STEER ${item.threadId} [${item.model}], mid-turn: "${item.followup}"`
+        : `  INTERRUPTED ${item.threadId} [${item.model}]${item.followup ? `, then: "${item.followup}"` : ""}`,
     );
   }
   for (const item of [...reviews.values()].slice(0, limit)) {
@@ -1417,26 +1612,43 @@ function buildReport(input: ReportInput): SimAuditReport {
     out.push(
       `  ${item.model} (${item.providerInstanceId}): review live rules under it, and carry if it is a new generation`,
     );
-  if (simGateLog) {
+  if (gateLogs) {
     out.push("");
     out.push("== 6. Gate Telemetry (in window) ==");
-    const counts = Object.entries(simGateLog.counts)
-      .map(([key, value]) => `${key}=${value}`)
-      .join(", ");
-    out.push(
-      `sim-gate.log: ${simGateLog.present ? `${simGateLog.total} events (${counts || "none"})` : "not present yet"}`,
-    );
-    for (const note of simGateLog.notable.slice(-10)) {
+    for (const { name, log } of gateLogs) {
+      const counts = Object.entries(log.counts)
+        .map(([key, value]) => `${key}=${value}`)
+        .join(", ");
       out.push(
-        `  [${note.time.slice(0, 16)}] ${note.outcome} session=${note.session} ${note.target}`,
+        `${name}: ${log.present ? `${log.total} events (${counts || "none"})` : "not present yet"}`,
       );
+      for (const note of log.notable.slice(-10)) {
+        out.push(
+          `  [${note.time.slice(0, 16)}] ${note.outcome} session=${note.session} ${note.target}`,
+        );
+      }
     }
   }
   out.push("");
-  out.push("== 7. Recently Changed Live Rules With Open Predictions (last 10) ==");
-  for (const attempt of [...open].sort((a, b) => b.round.localeCompare(a.round)).slice(0, 10)) {
+  // Rules nobody has observed yet, oldest first: they are the ones a later audit must not lose sight of.
+  const openByNeed = open.toSorted(
+    (a, b) =>
+      Number(standing(a).length > 0) - Number(standing(b).length > 0) ||
+      a.round.localeCompare(b.round) ||
+      a.id.localeCompare(b.id, undefined, { numeric: true }),
+  );
+  const openShown = openByNeed.slice(0, input.options.limit ?? OPEN_PREDICTIONS_SHOWN);
+  out.push(
+    `== 7. Live Rules With Open Predictions (${open.length}; never observed first, then oldest) ==`,
+  );
+  for (const attempt of openShown) {
     out.push(
       `  ${attempt.id} (${problemOf(attempt.id)}, ${attempt.round}) ${attempt.files[0] ?? ""}, open: ${attempt.pending.join(", ") || "none"}`,
+    );
+  }
+  if (openShown.length < open.length) {
+    out.push(
+      `  … ${open.length - openShown.length} more; list them all with audit limit=${Math.min(open.length, SIM_MAX_INSPECT_LINES)}`,
     );
   }
   if (advisorEscalation) {
@@ -1473,6 +1685,20 @@ function buildReport(input: ReportInput): SimAuditReport {
   };
 }
 
+/** Marks a failed tool call; MCP clients also report a refusal as a completed call whose content is "Error: …". */
+function failureNote(payload: Data) {
+  const output = payload.output;
+  const content = typeof output === "string" ? output : str(record(output).content);
+  const error =
+    payload.type === "dynamic_tool" && content?.startsWith("Error:") ? content : undefined;
+  if (payload.status !== "failed" && error === undefined) return "";
+  const reason = error ?? content;
+  if (!reason) return " FAILED";
+  const message = /"message":"((?:[^"\\]|\\.)*)"/.exec(reason)?.[1];
+  const text = message?.replace(/\\n/g, " ") ?? reason.replace(/^Error:\s*/, "");
+  return ` FAILED: ${squashText(text, 160)}`;
+}
+
 function renderInspection(
   thread: ThreadRow,
   runRows: ReadonlyArray<RunRow>,
@@ -1493,17 +1719,28 @@ function renderInspection(
     });
   }
   for (const row of messages) {
-    const text = parseJson(row.payload_json).text;
+    const msgPayload = parseJson(row.payload_json);
+    const text = msgPayload.text;
     if (row.role === "user") {
       const own = extractUserText(text);
       if (!own) continue;
-      userTurn += 1;
-      entries.push({
-        at: row.created_at,
-        order: 1,
-        subOrder: userTurn,
-        line: `U${userTurn} [${row.created_at.slice(0, 19).replace("T", " ")}]: ${squashText(own, 600)}`,
-      });
+      const stamp = row.created_at.slice(0, 19).replace("T", " ");
+      if (!isHumanUserMessage(msgPayload)) {
+        entries.push({
+          at: row.created_at,
+          order: 1,
+          subOrder: entries.length,
+          line: `  agent-input [${stamp}]: ${squashText(own, 600)}`,
+        });
+      } else {
+        userTurn += 1;
+        entries.push({
+          at: row.created_at,
+          order: 1,
+          subOrder: entries.length,
+          line: `U${userTurn} [${stamp}]: ${squashText(own, 600)}`,
+        });
+      }
     } else {
       entries.push({
         at: row.created_at,
@@ -1525,7 +1762,7 @@ function renderInspection(
       at: item.updated_at,
       order: 2,
       subOrder: item.ordinal,
-      line: `  tool: ${detail}`,
+      line: `  tool: ${detail}${failureNote(payload)}`,
     });
   }
   for (const event of events) {

@@ -517,6 +517,7 @@ const make = Effect.gen(function* () {
   const threadCwd = new Map<ThreadId, string | undefined>();
   const pendingHarness = new Map<string, Set<string>>();
   const threadSelection = new Map<ThreadId, Selection>();
+  const lastRunSelection = new Map<ThreadId, Selection>();
   const runSelectionById = new Map<string, Selection>();
   const interruptReasons = new Map<string, string>();
   const interrupted = new Map<ThreadId, InterruptedRun>();
@@ -641,13 +642,37 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const hasHarnessSpecificEntries = (known: ReadonlySet<string>, model: string) => {
+    const suffix = `::${model}`;
+    for (const entry of known) {
+      if (entry.endsWith(suffix)) return true;
+    }
+    return false;
+  };
+
   const observeModel = Effect.fnUntraced(function* (
     event: OrchestrationV2DomainEvent,
     selection: Selection,
   ) {
-    observedModels ??= new Set(yield* sim.getObservedModels());
-    const key = `${selection.providerInstanceId}:${selection.model}`;
-    if (observedModels.has(key) || observedModels.has(selection.model)) return;
+    if (!selection.model || selection.model === "unknown") return;
+    if (observedModels === undefined) {
+      const seeded = new Set(yield* sim.getObservedModels());
+      const priorTelemetry = yield* sim.readTelemetry();
+      for (const entry of priorTelemetry) {
+        if (entry.kind === "new_model_observed") {
+          seeded.add(`${entry.providerInstanceId}::${entry.model}`);
+        }
+      }
+      observedModels = seeded;
+    }
+    const key = `${selection.providerInstanceId}::${selection.model}`;
+    if (observedModels.has(key)) return;
+    if (
+      !hasHarnessSpecificEntries(observedModels, selection.model) &&
+      observedModels.has(selection.model)
+    ) {
+      return;
+    }
     observedModels.add(key);
     yield* sim.recordTelemetry({
       ts: DateTime.formatIso(event.occurredAt),
@@ -692,7 +717,6 @@ const make = Effect.gen(function* () {
       providerThread.driver === CLAUDE_DRIVER
         ? providerThread.nativeThreadRef?.nativeId
         : undefined;
-    if (nativeId) remember(claudeSession, threadId, nativeId);
     if (
       activeProviderThread.get(threadId) === providerThread.id &&
       (!nativeId || nativeId === previousNative)
@@ -703,6 +727,7 @@ const make = Effect.gen(function* () {
     const thread = yield* projections.findThread(threadId);
     if (thread?.activeProviderThreadId !== providerThread.id) return;
     remember(activeProviderThread, threadId, providerThread.id);
+    if (nativeId) remember(claudeSession, threadId, nativeId);
     const extraSessionIds = [
       ...new Set([previousNative, nativeId].filter((id): id is string => Boolean(id))),
     ].map((id) => `cc:${id}`);
@@ -713,44 +738,50 @@ const make = Effect.gen(function* () {
     });
   });
 
-  const handleSelectionChange = Effect.fnUntraced(function* (
+  const handleSelectionChange = (
     event: OrchestrationV2DomainEvent,
     thread: OrchestrationV2AppThread,
-  ) {
-    const next: Selection = {
+  ) => {
+    // Only refresh current metadata; mid_thread_model_switch fires on run.created once a turn uses it.
+    remember(threadSelection, event.threadId, {
       providerInstanceId: thread.modelSelection.instanceId ?? thread.providerInstanceId,
       model: thread.modelSelection.model,
-    };
-    let previous = threadSelection.get(event.threadId);
-    if (previous?.providerInstanceId === next.providerInstanceId && previous.model === next.model) {
-      return;
-    }
-    remember(threadSelection, event.threadId, next);
-    const records = yield* projections.getThreadRecords(event.threadId, ["runs"]);
-    // Picking a model before the first turn is setup, not a switch.
-    if (records.runs.length === 0) return;
-    const latest = records.runs.toSorted((a, b) => b.ordinal - a.ordinal)[0]!;
-    previous ??= runSelection(latest);
-    if (previous.providerInstanceId === next.providerInstanceId && previous.model === next.model) {
-      return;
-    }
-    yield* sim.recordTelemetry({
-      ts: DateTime.formatIso(event.occurredAt),
-      kind: "mid_thread_model_switch",
-      threadId: event.threadId,
-      fromProvider: previous.providerInstanceId,
-      fromModel: previous.model,
-      toProvider: next.providerInstanceId,
-      toModel: next.model,
     });
-  });
+  };
 
   const handleRunCreated = Effect.fnUntraced(function* (
     event: Extract<OrchestrationV2DomainEvent, { type: "run.created" }>,
   ) {
     const run = event.payload;
-    remember(runSelectionById, run.id, runSelection(run));
-    remember(threadSelection, event.threadId, runSelection(run));
+    const selection = runSelection(run);
+    remember(runSelectionById, run.id, selection);
+    remember(threadSelection, event.threadId, selection);
+    let previous = lastRunSelection.get(event.threadId);
+    if (previous === undefined) {
+      const records = yield* projections
+        .getThreadRecords(event.threadId, ["runs"])
+        .pipe(Effect.orElseSucceed(() => null));
+      const priorRun = records?.runs
+        .filter((candidate) => candidate.id !== run.id && candidate.ordinal <= run.ordinal)
+        .toSorted((a, b) => b.ordinal - a.ordinal)[0];
+      if (priorRun) previous = runSelection(priorRun);
+    }
+    remember(lastRunSelection, event.threadId, selection);
+    if (
+      previous !== undefined &&
+      (previous.providerInstanceId !== selection.providerInstanceId ||
+        previous.model !== selection.model)
+    ) {
+      yield* sim.recordTelemetry({
+        ts: DateTime.formatIso(event.occurredAt),
+        kind: "mid_thread_model_switch",
+        threadId: event.threadId,
+        fromProvider: previous.providerInstanceId,
+        fromModel: previous.model,
+        toProvider: selection.providerInstanceId,
+        toModel: selection.model,
+      });
+    }
     if (run.restartContinuationOfRunId || run.usageLimitContinuationOfRunId) return;
     const stopped = interrupted.get(event.threadId);
     if (!stopped || stopped.runId === run.id) return;
@@ -826,7 +857,8 @@ const make = Effect.gen(function* () {
       case "thread.model-selection-updated":
       case "thread.provider-switched":
         threadCwd.delete(event.threadId);
-        return yield* handleSelectionChange(event, event.payload);
+        handleSelectionChange(event, event.payload);
+        return;
       case "run.created":
         return yield* handleRunCreated(event);
       case "run.updated":

@@ -11,6 +11,7 @@ import * as NodePath from "node:path";
 import {
   DAY_MS,
   FORK_FAMILY_REASON,
+  SHELL_GLOB,
   SIM_DEFAULT_PAGE_CHARS,
   SIM_DEPENDS,
   SIM_FAILURE_RESULTS,
@@ -81,7 +82,8 @@ const AMENDABLE = {
   beforeOutcome: ["expect", "policy", "domain"],
   backfilledBeforeOutcome: ["round", "sample", "predicted"],
 };
-const RELATED_LIMIT = 3;
+// Related entries are demanded in brief (~1k chars each), so more of them fit than sim.mjs's 3 full reads.
+const RELATED_LIMIT = 8;
 const RELATED_FLOOR = 0.5;
 const RELATED_LENGTH = 0.5;
 const SEEN_DAYS = 14;
@@ -448,7 +450,9 @@ function applyAttempt(state: SimState, data: unknown, ctx: EventContext, paths: 
         errors.push('an "add" supersedes nothing; use revise or replace');
       }
       if ((input.action === "revise" || input.action === "replace") && !supersedesList.length) {
-        errors.push(`a ${input.action} must name the attempt it changes in supersedes`);
+        errors.push(
+          `a ${input.action} must name the attempt it changes in supersedes; a rule that is new is an "add"`,
+        );
       }
     }
     for (const id of supersedesList) {
@@ -712,8 +716,7 @@ function applyAmend(state: SimState, data: unknown, ctx: EventContext, paths: Si
     else if (AMENDABLE.backfilledBeforeOutcome.includes(field) && !attempt.backfilled) {
       extra = " after the fact (a prediction stands as it was made)";
     } else if ([...AMENDABLE.beforeOutcome, ...AMENDABLE.backfilledBeforeOutcome].includes(field)) {
-      extra =
-        " once it has had an outcome (what was predicted, and where, stands as it was judged)";
+      extra = ` once it has had an outcome (what was predicted, and where, stands as it was judged)${attempt.live ? `; to change it, record a revise with supersedes ["${attempt.id}"] and the new ${field}` : ""}`;
     }
     throw invalid(`an attempt's ${field} cannot be amended${extra}`);
   }
@@ -1295,6 +1298,9 @@ function readHarnessFile(
 }
 
 const countSquashed = (text: string, phrase: string) => text.split(phrase).length - 1;
+/** Whether a live attempt's anchor is still in its first file's (squashed) text. */
+const anchorHolds = (squashed: string, attempt: SimAttempt) =>
+  countSquashed(squashed, squash(attempt.anchor ?? "")) > 0;
 const occurrences = (text: string, phrase: string | null) =>
   countSquashed(squash(text), squash(phrase ?? ""));
 
@@ -1412,7 +1418,7 @@ export function inspectHarness(state: SimState, paths: SimResolvedPaths): SimHar
       if (first.startsWith("~/.claude/"))
         drift.push({ attempt, reason: `${first} does not exist` });
       else unchecked.push(attempt);
-    } else if (!countSquashed(entry.squashed, anchors.get(attempt) ?? "")) {
+    } else if (!anchorHolds(entry.squashed, attempt)) {
       drift.push({ attempt, reason: `"${attempt.anchor}" is no longer in ${first}` });
     }
   }
@@ -1507,10 +1513,11 @@ function demandShown(
   need: Need,
   text: string | null = null,
   hint = "",
+  named: ReadonlySet<string> = new Set(),
 ) {
   if (text !== null) {
     for (const id of relatedProblems(state, text)) {
-      if (!need.has(id)) need.set(id, ["full", "it shares words with your change"]);
+      if (!need.has(id)) need.set(id, ["brief", "it shares words with your change"]);
     }
   }
   const lacking = [...need].filter(
@@ -1519,7 +1526,9 @@ function demandShown(
   const unseen =
     text === null
       ? []
-      : state.problems.filter((problem) => !shown.has(problem.id) && !need.has(problem.id));
+      : state.problems.filter(
+          (problem) => !shown.has(problem.id) && !named.has(problem.id) && !need.has(problem.id),
+        );
   if (!lacking.length && !unseen.length) return;
   const lines: Array<string> = [];
   for (const level of ["full", "brief"] as const) {
@@ -1535,12 +1544,8 @@ function demandShown(
     lines.push(...group.map(([id, [, why]]) => `${indexLine(findProblem(state, id)!)}  <- ${why}`));
   }
   if (unseen.length) {
-    const few = unseen.length < state.problems.length;
-    const command = few
-      ? `SIM read action "show" with ids ${unseen.map((problem) => problem.id).join(" ")} and brief: true`
-      : 'SIM read action "brief_all"';
     lines.push(
-      `a new root cause needs the whole record in view first: ${command} (${few ? "" : "every page; "}${unseen.length} of ${state.problems.length} entries not shown to this session as they are now)`,
+      `a new root cause needs every root cause in view first: SIM read action "index" (every page; ${unseen.length} of ${state.problems.length} entries not shown to this session under their current name)`,
     );
   }
   lines.push(
@@ -1553,6 +1558,7 @@ function requireReading(
   state: SimState,
   shown: ReadonlyMap<string, "full" | "brief">,
   input: Data,
+  named: ReadonlySet<string>,
 ) {
   const { need, text } = mustReadInFull(state, input);
   demandShown(
@@ -1561,6 +1567,7 @@ function requireReading(
     need,
     text,
     'If one of these entries is the root cause of your change, record under it ("problem"). ',
+    named,
   );
   return [...need.keys()];
 }
@@ -1908,6 +1915,8 @@ interface SeenLog {
   at: Record<string, number>;
   index_at?: number;
   files_at?: Record<string, number>;
+  /** Entries whose current name an index page showed: enough to rule them out as the home of a new root cause. */
+  named?: Record<string, { mark: string; at: number }>;
   t3_epoch?: number;
 }
 
@@ -2183,14 +2192,42 @@ function currentLog(paths: SimResolvedPaths, session: string, scope: SimSeenScop
   return fresh;
 }
 
-function markIndexShown(paths: SimResolvedPaths, scope: SimSeenScope, file: string | null = null) {
+const nameMark = (problem: SimProblem) => sha(problem.name).slice(0, 16);
+
+function markIndexShown(
+  paths: SimResolvedPaths,
+  scope: SimSeenScope,
+  file: string | null = null,
+  listed: ReadonlyArray<SimProblem> = [],
+) {
   const now = Date.now();
   for (const session of scope.sessions) {
     const log = currentLog(paths, session, scope);
     if (file) log.files_at = { ...log.files_at, [file]: now };
     else log.index_at = now;
+    if (listed.length) {
+      log.named = { ...log.named };
+      for (const problem of listed) log.named[problem.id] = { mark: nameMark(problem), at: now };
+    }
     saveSeen(paths, session, log);
   }
+}
+
+/** Entries the caller saw listed under their current name in this context epoch. */
+function namedTo(paths: SimResolvedPaths, state: SimState, scope: SimSeenScope): Set<string> {
+  const named = new Set<string>();
+  const now = Date.now();
+  for (const session of scope.sessions) {
+    const log = readSeen(paths, session);
+    if ((log.t3_epoch ?? 0) < scope.epoch) continue;
+    for (const problem of state.problems) {
+      const seen = log.named?.[problem.id];
+      if (!seen || seen.mark !== nameMark(problem) || seen.at < scope.resetAt) continue;
+      if (session === SIM_UNKNOWN && now - seen.at > SITTING_MINUTES * 60_000) continue;
+      named.add(problem.id);
+    }
+  }
+  return named;
 }
 
 export function markShown(
@@ -2564,7 +2601,15 @@ export function runRead(context: SimReadContext, request: SimReadRequest): SimRe
         head,
         units: state.problems.map(indexLine),
         tail,
-        shown: writable ? () => markIndexShown(paths, scope) : null,
+        shown: writable
+          ? (parts) =>
+              markIndexShown(
+                paths,
+                scope,
+                null,
+                parts.map(({ index }) => state.problems[index]!),
+              )
+          : null,
       });
       return { text };
     }
@@ -2769,10 +2814,18 @@ const callerHarness = (caller: SimCallerContext) => caller.driver ?? caller.prov
 
 /** Fill what the server knows about the caller into an attempt the caller left open. */
 function resolveAttemptDefaults(
-  input: SimAttemptInput,
+  given: SimAttemptInput,
   caller: SimCallerContext,
   paths: SimResolvedPaths,
 ): SimAttemptInput {
+  // An entry id is never a model name: an attempt that names no entry meant it as `problem`.
+  const idAsPolicy =
+    given.problem === undefined &&
+    given.new === undefined &&
+    /^P\d+$/.test(given.policy?.trim() ?? "");
+  const input: SimAttemptInput = idAsPolicy
+    ? { ...given, problem: given.policy?.trim(), policy: undefined }
+    : given;
   const files = input.files?.map((file) => resolveCallerFile(file, caller, paths));
   const global = files?.length && files.every((file) => file.startsWith("~/.claude/"));
   const policy = input.policy ?? caller.model;
@@ -2848,6 +2901,14 @@ function attemptData(input: SimAttemptInput): Data {
   return data;
 }
 
+const realHarnessFile = (file: string, paths: SimResolvedPaths) => {
+  try {
+    return NodeFS.realpathSync(expandHarnessFile(file, paths));
+  } catch {
+    return file;
+  }
+};
+
 /**
  * Anchor checks right after the edit: the anchor must identify exactly one place, and the file that
  * holds it moves first. `overrides` stands in for files whose new content is not on disk yet.
@@ -2873,12 +2934,13 @@ function checkAgainstFiles(
       return text === null ? 0 : occurrences(text, anchor);
     });
     const holders = files.filter((_, index) => (hits[index] ?? 0) > 0);
+    const realHolders = new Set(holders.map((file) => realHarnessFile(file, paths)));
     const first = holders[0];
     if (!first) {
       findings.push(
         `the anchor is in none of ${files.join(", ")}; make the change first, and quote a phrase of the rule exactly`,
       );
-    } else if (holders.length > 1 || (hits[files.indexOf(first)] ?? 0) > 1) {
+    } else if (realHolders.size > 1 || (hits[files.indexOf(first)] ?? 0) > 1) {
       findings.push(
         `the anchor occurs more than once in ${holders.join(", ")}; quote a longer phrase that occurs once`,
       );
@@ -2956,7 +3018,12 @@ function prepareAttempt(
   }
   const findings = checkAgainstFiles(data, paths, overrides);
   const scope = seenScope(paths, caller);
-  data.considered = requireReading(state, shownTo(paths, state, scope), data);
+  data.considered = requireReading(
+    state,
+    shownTo(paths, state, scope),
+    data,
+    namedTo(paths, state, scope),
+  );
   if (data.backfilled !== true) {
     requireIndexConsulted(
       paths,
@@ -3039,7 +3106,7 @@ function writeShown(
   const need: Need = new Map();
   for (const [problem, level, why] of needOf(state))
     if (problem) need.set(problem.id, [level, why]);
-  demandShown(state, before, need, textOf(state));
+  demandShown(state, before, need, textOf(state), "", namedTo(paths, state, scope));
   const done = append(paths, op, data, stampCtx);
   keepShown(paths, before, done.state, scope);
   return done;
@@ -3226,8 +3293,13 @@ function observe(
   const harness = input.harness ?? callerHarness(caller);
   const policy = input.policy ?? caller.model;
   const domain = input.domain ?? hit?.attempt.domain;
+  const onlyPredicted =
+    NEEDS_PREDICTED.includes(input.result) && hit?.attempt.predicted.length === 1
+      ? hit.attempt.predicted[0]
+      : undefined;
+  const target = input.target ?? onlyPredicted;
   const observation: Data = {
-    ...(input.target !== undefined ? { target: input.target } : {}),
+    ...(target !== undefined ? { target } : {}),
     result: input.result,
     evidence: input.evidence,
     source: selfGradeReason ? "self" : input.source,
@@ -3281,7 +3353,11 @@ function diffPreview(before: string, after: string): string {
 }
 
 function proposedContent(request: SimApplyHarnessChangeRequest, current: string | null): string {
-  if (request.oldText !== undefined || request.newText !== undefined) {
+  const replaces = request.oldText !== undefined || request.newText !== undefined;
+  if (replaces && (request.content !== undefined || request.append !== undefined)) {
+    throw invalid("give either oldText and newText, or content (with append), not both");
+  }
+  if (replaces) {
     if (request.oldText === undefined || request.newText === undefined) {
       throw invalid("give both oldText and newText for a replacement");
     }
@@ -3304,6 +3380,47 @@ function proposedContent(request: SimApplyHarnessChangeRequest, current: string 
   return request.content;
 }
 
+interface HarnessTarget {
+  /** The file a write replaces: the symlink's target when the path is a link. */
+  readonly writeTarget: string;
+  readonly mode: number | undefined;
+  /** Bytes on disk, or null when nothing exists at the path yet. */
+  readonly original: Buffer | null;
+}
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** What an apply would replace: a regular file (also through a symlink) or nothing yet. */
+function readHarnessTarget(absolute: string, shown: string): HarnessTarget {
+  let writeTarget = absolute;
+  let stat: NodeFS.Stats | undefined;
+  try {
+    stat = NodeFS.lstatSync(absolute, { throwIfNoEntry: false });
+    if (stat?.isSymbolicLink()) {
+      writeTarget = NodeFS.realpathSync(absolute);
+      stat = NodeFS.statSync(writeTarget);
+    }
+  } catch (error) {
+    throw fail("io", `cannot inspect ${shown}: ${errorText(error)}`);
+  }
+  if (stat === undefined) return { writeTarget, mode: undefined, original: null };
+  if (stat.isDirectory()) {
+    throw fail("forbidden_path", `${shown} is a directory; name a single harness file`);
+  }
+  if (!stat.isFile()) throw fail("forbidden_path", `${shown} is not a regular file`);
+  try {
+    return { writeTarget, mode: stat.mode & 0o7777, original: NodeFS.readFileSync(writeTarget) };
+  } catch (error) {
+    throw fail("io", `cannot read ${shown}: ${errorText(error)}`);
+  }
+}
+
+const sameTarget = (a: HarnessTarget, b: HarnessTarget) =>
+  a.writeTarget === b.writeTarget &&
+  (a.original === null
+    ? b.original === null
+    : b.original !== null && a.original.equals(b.original));
+
 export interface SimHarnessChangeOutcome {
   readonly result: SimApplyHarnessChangeResult;
   /** Files of the recorded attempt, in the record's spelling; empty for a dry run. */
@@ -3317,6 +3434,9 @@ export function runApplyHarnessChange(
   request: SimApplyHarnessChangeRequest,
   options: { readonly classify: (absolute: string) => "record" | "harness" | null },
 ): SimHarnessChangeOutcome {
+  if (SHELL_GLOB.test(request.file)) {
+    throw fail("forbidden_path", `${request.file} is a glob pattern; name a single harness file`);
+  }
   const absolute = NodePath.resolve(
     caller.workspaceRoot ?? paths.homeDir,
     expandCallerPath(request.file, paths),
@@ -3368,24 +3488,30 @@ export function runApplyHarnessChange(
     resolveCallerFile(item, caller, paths),
   );
   const files = [file, ...attemptFiles.filter((item) => item !== file)];
-  let writeTarget = absolute;
-  let originalMode: number | undefined;
-  let current: string | null = null;
-  let existed = false;
-  try {
-    writeTarget = NodeFS.realpathSync(absolute);
-    const stat = NodeFS.statSync(writeTarget);
-    originalMode = stat.mode & 0o7777;
-    current = NodeFS.readFileSync(writeTarget, "utf8");
-    existed = true;
-  } catch {
-    writeTarget = absolute;
-    current = null;
-  }
+  const before = readHarnessTarget(absolute, request.file);
+  const { writeTarget, mode, original } = before;
+  const current = original?.toString("utf8") ?? null;
   const next = proposedContent(request, current);
   if (next === current) throw invalid("the change leaves the file as it is");
   const overrides = new Map([[file, next]]);
   const prepared = prepareAttempt(paths, loaded, caller, { ...request.attempt, files }, overrides);
+  const nextSquashed = squash(next);
+  const broken = allAttempts(loaded.state).filter(
+    (attempt) =>
+      attempt.live &&
+      attempt.files[0] === file &&
+      !supersedes.has(attempt.id) &&
+      !anchorHolds(nextSquashed, attempt),
+  );
+  if (broken.length) {
+    throw fail("drift", [
+      ...broken.map(
+        (attempt) =>
+          `DRIFT ${attempt.id}: this edit removes or rewords its anchor "${attempt.anchor}" in ${file}`,
+      ),
+      "Keep the other recorded rules in this file intact, or name the attempt this change replaces in supersedes.",
+    ]);
+  }
   const target = prepared.target;
   const predicted = Array.isArray(prepared.data.predicted)
     ? (prepared.data.predicted as Array<string>)
@@ -3409,9 +3535,15 @@ export function runApplyHarnessChange(
       recordedFiles: [],
     };
   }
-  const original = existed ? NodeFS.readFileSync(writeTarget) : null;
+  // Another tool may have written the file since it was read; do not overwrite that edit.
+  if (!sameTarget(before, readHarnessTarget(absolute, request.file))) {
+    throw fail(
+      "drift",
+      `${request.file} changed on disk while this edit was prepared; read it again`,
+    );
+  }
   NodeFS.mkdirSync(NodePath.dirname(writeTarget), { recursive: true });
-  writeWhole(writeTarget, next, { mode: originalMode });
+  writeWhole(writeTarget, next, { mode });
   let done: ReturnType<typeof append>;
   try {
     // On disk now: the anchor must hold there, not only in the proposal.
@@ -3420,7 +3552,7 @@ export function runApplyHarnessChange(
   } catch (error) {
     // Once the journal holds the attempt, the edit is recorded: keep it even if a later step (sim.json, backup) failed.
     if (readJournal(paths.journalPath).events.length <= loaded.journal.events.length) {
-      if (original !== null) writeWhole(writeTarget, original, { mode: originalMode });
+      if (original !== null) writeWhole(writeTarget, original, { mode });
       else NodeFS.rmSync(writeTarget, { force: true });
     }
     throw error;

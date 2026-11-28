@@ -28,6 +28,8 @@ const SIM_INSTRUCTION_CACHE_MAX_ENTRIES = 512;
 
 // Claude Code loads ~/.claude/AGENTS.md itself; injecting it again would double every rule.
 const CLAUDE_DRIVER = "claudeAgent";
+// Content-equality fallback (copied rather than linked rule files) is capped so large files only match by realpath.
+const MAX_NATIVE_COMPARE_BYTES = 128 * 1024;
 const TRUNCATION_POINTER = "… (use sim_read for full details)";
 // Shorter anchors match too many unrelated lines to drop a rule on.
 const MIN_ANCHOR_LENGTH = 8;
@@ -452,7 +454,7 @@ function simGuideSection(
     "## Self-Improvement Memory (SIM)",
     "",
     "SIM records every change to the agent harness across providers and models. Use its T3 tools `sim_read`, `sim_write` and `sim_apply_harness_change`.",
-    "- Before you edit a harness file (`AGENTS.md`, `CLAUDE.md`, harness notes or hooks), call `sim_read`: `index` or `by_file` first, then `show` on the relevant P-ids, or `brief_all` before you open a new root cause.",
+    "- Before you edit a harness file (`AGENTS.md`, `CLAUDE.md`, harness notes or hooks), call `sim_read`: `index` or `by_file` first, then `show` on the relevant P-ids. Before you open a new root cause, read every `index` page; the write then names the closest entries to read in brief.",
     "- Make the edit with `sim_apply_harness_change`, which edits and records in one step (live edits require full-access/default mode; pass `dryRun: true` in narrower modes or when the user must approve first). Never edit `sim.json`, `sim.jsonl` or `sim.lock` directly.",
     "- Never grade your own change `fixed` from this thread. A later session or an independent `delegate_task` grader records the outcome with `sim_write` (`observe`).",
     ...(advisor === null
@@ -480,6 +482,14 @@ function isFile(path: string): boolean {
   }
 }
 
+function safeRealpath(path: string): string {
+  try {
+    return NodeFS.realpathSync(path);
+  } catch {
+    return NodePath.resolve(path);
+  }
+}
+
 function resolveRuleFilePaths(settings: SimSettingsConfig, paths: SimResolvedPaths): Array<string> {
   const candidates = [
     NodePath.join(paths.harnessDir, "AGENTS.md"),
@@ -494,12 +504,7 @@ function resolveRuleFilePaths(settings: SimSettingsConfig, paths: SimResolvedPat
   const resolved: Array<string> = [];
   for (const candidate of candidates) {
     if (!isFile(candidate) || classifyHarnessPath(candidate, paths) === "record") continue;
-    let real = candidate;
-    try {
-      real = NodeFS.realpathSync(candidate);
-    } catch {
-      // Keep the resolved path.
-    }
+    const real = safeRealpath(candidate);
     if (seen.has(real)) continue;
     seen.add(real);
     resolved.push(candidate);
@@ -515,6 +520,33 @@ function readRuleFile(path: string): string | undefined {
   }
 }
 
+/** Global rule files the provider CLI loads by itself (T3 links ~/.gemini/AGENTS.md into agy's GEMINI_HOME). */
+function nativeRuleFilePaths(driver: string, paths: SimResolvedPaths): ReadonlyArray<string> {
+  switch (driver) {
+    case "antigravity":
+      return [
+        NodePath.join(paths.homeDir, ".gemini", "AGENTS.md"),
+        NodePath.join(paths.homeDir, ".gemini", "GEMINI.md"),
+      ];
+    case "codex":
+      return [NodePath.join(paths.homeDir, ".codex", "AGENTS.md")];
+    default:
+      return [];
+  }
+}
+
+function collectNativeRuleFiles(driver: string, paths: SimResolvedPaths) {
+  const realPaths = new Set<string>();
+  const contents = new Set<string>();
+  for (const candidate of nativeRuleFilePaths(driver, paths)) {
+    if (!isFile(candidate)) continue;
+    realPaths.add(safeRealpath(candidate));
+    const text = readRuleFile(candidate);
+    if (text !== undefined && utf8Bytes(text) <= MAX_NATIVE_COMPARE_BYTES) contents.add(text);
+  }
+  return { realPaths, contents };
+}
+
 /** Every returned section stays at or under `SIM_SECTION_MAX_UTF8_BYTES` UTF-8 bytes. */
 export function buildSimThreadInstructions(
   input: SimThreadInstructionsInput,
@@ -525,6 +557,7 @@ export function buildSimThreadInstructions(
   if (ruleFilePaths.length === 0 && !isFile(paths.journalPath)) return [];
 
   const attemptsByFile = indexAttemptsByFile(input.simState, paths);
+  const native = collectNativeRuleFiles(input.driver, paths);
   const files: Array<RuleFile> = [];
   // Keyed by reason and anchor so a rule SIM attaches to several files is listed once.
   const withheld = new Map<string, SimWithheldRule>();
@@ -534,7 +567,11 @@ export function buildSimThreadInstructions(
     const label = canonicalHarnessFile(path, paths);
     const filtered = filterBlocks(parseRuleFile(text), attemptsByFile.get(label) ?? [], input);
     for (const rule of filtered.withheld) withheld.set(`${rule.reason}\u0000${rule.anchor}`, rule);
-    if (filtered.blocks.length > 0) files.push({ label, blocks: filtered.blocks });
+    // Withheld rules still come from a natively loaded file; only its text is not injected twice.
+    const isNative =
+      native.realPaths.has(safeRealpath(path)) ||
+      (utf8Bytes(text) <= MAX_NATIVE_COMPARE_BYTES && native.contents.has(text));
+    if (!isNative && filtered.blocks.length > 0) files.push({ label, blocks: filtered.blocks });
   }
   const { sections, omitted } = packRuleSections(files, SIM_MAX_INJECTED_SECTIONS - 1);
   return [...sections, simGuideSection(settings, omitted, [...withheld.values()])];
