@@ -277,9 +277,16 @@ describe("detectShellWriteTargets", () => {
       targets: ["/w/a", "/w/b", "/x/c"],
     },
     {
-      name: "joins no name for globs or rsync's contents-of-dir source",
-      command: "cp hooks/*.mjs ~/.claude/hooks/; rsync -a notes/ ~/.claude/notes/",
-      targets: ["~/.claude/hooks/", "~/.claude/notes/"],
+      name: "keeps a bulk copy's glob and names a copied directory's contents",
+      command:
+        "cp hooks/*.mjs ~/.claude/hooks; rsync -a notes/ ~/.claude/notes; cp -r skills/. ~/.claude/skills/; cp skills/*/SKILL.md /out/; cp $SRC/* ~/.claude/agents/",
+      targets: [
+        "~/.claude/hooks/*.mjs",
+        "~/.claude/notes/*",
+        "~/.claude/skills/*",
+        "/out/SKILL.md",
+        "~/.claude/agents/",
+      ],
     },
     {
       name: "keeps a cd guarded by || from moving its fallback group or pipeline",
@@ -538,6 +545,31 @@ describe("SimObserverReactor", () => {
               },
             ]
           : [],
+      );
+    }),
+  );
+
+  it.effect.each([
+    { name: "a copied hook", recorded: "~/.claude/hooks/gate.mjs", reported: false },
+    { name: "an unrelated note", recorded: "~/.claude/notes/x.md", reported: true },
+  ])("bulk copy into a harness dir, same-day record of $name", ({ recorded, reported }) =>
+    Effect.gen(function* () {
+      const { reactor, telemetry } = yield* setup({
+        state: {
+          problems: [
+            {
+              attempts: [
+                { by: `t3:${THREAD_ID}`, round: localDay(OCCURRED_AT), files: [recorded] },
+              ],
+            },
+          ],
+        } as never,
+      });
+      yield* reactor.handle(command("item-bulk", "cp new/*.mjs ~/.claude/hooks/"));
+      yield* reactor.handle(runEvent("run.updated", makeRun(RUN_ID, "completed")));
+      assert.deepStrictEqual(
+        telemetry().map((entry) => ("files" in entry ? entry.files : [])),
+        reported ? [["~/.claude/hooks/*.mjs"]] : [],
       );
     }),
   );

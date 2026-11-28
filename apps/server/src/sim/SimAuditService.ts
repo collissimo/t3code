@@ -20,6 +20,7 @@ import {
   SimServiceError,
   bare,
   classifyHarnessPath,
+  harnessTargetCovers,
   clipText,
   localIsoDay,
   type SimAuditOptions,
@@ -939,10 +940,11 @@ function buildReport(input: ReportInput): SimAuditReport {
       const group = entries
         .filter(([file, editTs]) => {
           const editDay = dayOf(editTs, edit.date);
-          const hasRecord = sessionIds.some((id) => {
-            const recordedDay = recordedFiles.get(id)?.get(file);
-            return recordedDay !== undefined && recordedDay >= editDay;
-          });
+          const hasRecord = sessionIds.some((id) =>
+            [...(recordedFiles.get(id) ?? [])].some(
+              ([recorded, day]) => day >= editDay && harnessTargetCovers(file, recorded),
+            ),
+          );
           return hasRecord === recorded;
         })
         .map(([file]) => file);

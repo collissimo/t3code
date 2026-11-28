@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 
 import {
   classifyHarnessPath,
+  harnessTargetCovers,
   ownReport,
   resolveSimPaths,
   SIM_FORMAT,
@@ -373,6 +374,34 @@ describe("classifyHarnessPath", () => {
       ),
     ).toBe("harness");
     expect(classifyHarnessPath("/var/tmp/AGENTS.md", sb.paths, undefined, opts)).toBeNull();
+  });
+
+  it("counts whole harness directories and bulk-copy globs by the entries they can name", () => {
+    using sb = sandbox();
+    const project = NodePath.join(sb.paths.homeDir, "repo");
+    const kind = (path: string) =>
+      classifyHarnessPath(path, sb.paths, undefined, { allowTmp: true });
+    expect(kind(NodePath.join(sb.paths.harnessDir, "skills"))).toBe("harness");
+    expect(kind(NodePath.join(project, ".claude/hooks"))).toBe("harness");
+    expect(kind(NodePath.join(sb.paths.harnessDir, "*"))).toBe("harness");
+    expect(kind(NodePath.join(sb.paths.harnessDir, "*.md"))).toBe("harness");
+    expect(kind(NodePath.join(sb.paths.harnessDir, "*.txt"))).toBeNull();
+    expect(kind(NodePath.join(sb.paths.simDir, "*"))).toBe("record");
+    expect(kind(NodePath.join(project, ".claude/*"))).toBe("harness");
+    expect(kind(NodePath.join(project, "*"))).toBeNull();
+    expect(kind(sb.paths.harnessDir)).toBeNull();
+  });
+});
+
+describe("harnessTargetCovers", () => {
+  it("settles a write by the same file, a file under a written directory, or a glob match", () => {
+    expect(harnessTargetCovers("~/.claude/AGENTS.md", "~/.claude/AGENTS.md")).toBe(true);
+    expect(harnessTargetCovers("~/.claude/skills/x", "~/.claude/skills/x/SKILL.md")).toBe(true);
+    expect(harnessTargetCovers("~/.claude/hooks/*.mjs", "~/.claude/hooks/gate.mjs")).toBe(true);
+    expect(harnessTargetCovers("~/.claude/*", "~/.claude/skills/x/SKILL.md")).toBe(true);
+    expect(harnessTargetCovers("~/.claude/hooks/*.mjs", "~/.claude/hooks/sub/a.mjs")).toBe(false);
+    expect(harnessTargetCovers("~/.claude/skills/x", "~/.claude/skills/xy/SKILL.md")).toBe(false);
+    expect(harnessTargetCovers("~/.claude/skills/x/SKILL.md", "~/.claude/skills/x")).toBe(false);
   });
 });
 

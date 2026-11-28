@@ -439,11 +439,61 @@ export function isPathWithinRoot(
   return target === root || isUnderDir(target, root);
 }
 
+/** Shell glob characters, including brace expansion. */
+export const SHELL_GLOB = /[*?[{]/;
+
+/** What a glob at the top of the harness dir, the SIM dir, or a project `.claude` dir can name. */
+const HARNESS_ROOT_ENTRIES = [...HARNESS_TOP_FILES, ...HARNESS_DIRS];
+const SIM_DIR_ENTRIES = [...RECORD_FILES, "seen"];
+const PROJECT_CLAUDE_ENTRIES = [...PROJECT_CLAUDE_DIRS, "settings.json", "settings.local.json"];
+
 /**
- * Classify a file path as a protected SIM record file ("record"), an agent harness file ("harness"),
- * or an ordinary workspace file (null). Matches `sim-gate.mjs` semantics.
+ * Classify a path a tool writes as a protected SIM record file ("record"), an agent harness file
+ * ("harness"), or an ordinary workspace file (null). Matches `sim-gate.mjs` semantics, which also
+ * count a whole harness directory. A glob such as a bulk copy's `~/.claude/*` counts by the known
+ * entries it matches.
  */
 export function classifyHarnessPath(
+  rawPath: string,
+  paths: Pick<SimResolvedPaths, "homeDir" | "harnessDir" | "simDir">,
+  cwd?: string,
+  options?: { readonly allowTmp?: boolean },
+): "record" | "harness" | null {
+  const kind = classifyConcretePath(rawPath, paths, cwd, options);
+  const pattern = NodePath.basename(rawPath.trim());
+  if (kind !== null || !SHELL_GLOB.test(pattern)) return kind;
+  const parent = canonicalRealPath(NodePath.dirname(rawPath.trim()), cwd, paths.homeDir);
+  const entries =
+    parent === canonicalRealPath(paths.harnessDir, "/", paths.homeDir)
+      ? HARNESS_ROOT_ENTRIES
+      : parent === canonicalRealPath(paths.simDir, "/", paths.homeDir)
+        ? SIM_DIR_ENTRIES
+        : NodePath.basename(parent) === ".claude"
+          ? PROJECT_CLAUDE_ENTRIES
+          : [];
+  for (const entry of entries) {
+    if (!NodePath.matchesGlob(entry, pattern)) continue;
+    const entryKind = classifyConcretePath(NodePath.join(parent, entry), paths, cwd, options);
+    if (entryKind !== null) return entryKind;
+  }
+  return null;
+}
+
+/**
+ * Whether a SIM record of `file` covers the harness write `target`: the same path, a file under a
+ * written directory, or a file that a written glob names.
+ */
+export function harnessTargetCovers(target: string, file: string): boolean {
+  const glob = SHELL_GLOB.test(target);
+  for (let path = file; ;) {
+    if (path === target || (glob && NodePath.matchesGlob(path, target))) return true;
+    const parent = NodePath.posix.dirname(path);
+    if (parent === path) return false;
+    path = parent;
+  }
+}
+
+function classifyConcretePath(
   rawPath: string,
   paths: Pick<SimResolvedPaths, "homeDir" | "harnessDir" | "simDir">,
   cwd?: string,
@@ -471,8 +521,7 @@ export function classifyHarnessPath(
     const parts = rel.split(NodePath.sep);
     const top = parts[0] ?? "";
     if (top === "backups" || top === "projects" || top === "state") return null;
-    if (HARNESS_TOP_FILES.has(rel)) return "harness";
-    if (HARNESS_DIRS.has(top) && parts.length > 1) return "harness";
+    if (HARNESS_TOP_FILES.has(rel) || HARNESS_DIRS.has(top)) return "harness";
     return null;
   }
   if (options?.allowTmp !== true) {
@@ -495,7 +544,7 @@ export function classifyHarnessPath(
   for (let i = 0; i < segs.length - 1; i += 1) {
     const next = segs[i + 1];
     if (segs[i] === ".claude" && next !== undefined && PROJECT_CLAUDE_DIRS.has(next)) {
-      if (i + 2 < segs.length) return "harness";
+      return "harness";
     }
   }
   return null;
