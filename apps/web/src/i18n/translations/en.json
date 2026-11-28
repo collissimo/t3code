@@ -13140,5 +13140,8 @@
   "c63d942911808821": "Green",
   "75f923f6e3e41def": "White",
   "04cabf0f2aa08368": "Black",
-  "a992afd4cdaa1317": "Cancel drawing"
+  "a992afd4cdaa1317": "Cancel drawing",
+  "cd9e0573b4527cba": "Not started",
+  "9ccf0467940ab333": "{done} of {total} done",
+  "235f8608ba0289ae": "Prompt"
 }

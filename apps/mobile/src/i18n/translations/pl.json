@@ -5746,5 +5746,6 @@
   "697e2c9a16ca72e1": "Narzędzie skryptowe",
   "c5e7b8c247cb9ee3": "Pozwala agentom w wątkach z pełnym dostępem uruchomić jeden program wykonujący wiele wywołań narzędzi i czytający tylko to, co wypisze. Jego operacje na plikach i w powłoce pomijają monity o uprawnienia dostawcy.",
   "64f6601655c89bbc": "Pamięć samodoskonalenia (SIM)",
-  "7b00e900729143c1": "Udostępniaj reguły środowiska, zabezpieczenia odczytu przed zapisem, telemetrię na żywo i narzędzia SIM między dostawcami. Wyłączenie ukrywa narzędzia SIM, zatrzymuje wstrzykiwanie reguł od następnej tury i wstrzymuje obserwatora."
+  "7b00e900729143c1": "Udostępniaj reguły środowiska, zabezpieczenia odczytu przed zapisem, telemetrię na żywo i narzędzia SIM między dostawcami. Wyłączenie ukrywa narzędzia SIM, zatrzymuje wstrzykiwanie reguł od następnej tury i wstrzymuje obserwatora.",
+  "235f8608ba0289ae": "Prompt"
 }

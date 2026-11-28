@@ -132,7 +132,7 @@ function workflowUsage(source: {
   };
 }
 
-function isoFromEpochMillis(value: number | undefined): string | null {
+export function isoFromEpochMillis(value: number | undefined): string | null {
   return value === undefined ? null : DateTime.formatIso(DateTime.makeUnsafe(value));
 }
 

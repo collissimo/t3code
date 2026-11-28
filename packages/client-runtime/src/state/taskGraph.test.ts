@@ -26,6 +26,7 @@ const run = (id: string, ordinal: number, status: string, started = true) =>
     status,
     userMessageId: MessageId.make(`message-${id}`),
     startedAt: started ? at(0) : null,
+    completedAt: null,
   }) as unknown as Projection["runs"][number];
 
 const message = (runId: string, text: string) =>
@@ -52,6 +53,8 @@ const agent = (
     title: id,
     status: "running",
     startedAt: at(1),
+    completedAt: null,
+    childThreadId: null,
     updatedAt: at(1),
     ...overrides,
   }) as OrchestrationV2Subagent;
@@ -77,9 +80,11 @@ describe("deriveTaskGraph", () => {
         agent("child", {
           parentNodeId: NodeId.make("lead"),
           status: "completed",
+          progress: "Stale line from before it finished",
           startedAt: at(3),
+          completedAt: at(9),
         }),
-        agent("lead", { startedAt: at(2) }),
+        agent("lead", { startedAt: at(2), progress: "  Reading\n the tests " }),
         agent("review", {
           startedAt: at(4),
           workflow: {
@@ -97,7 +102,7 @@ describe("deriveTaskGraph", () => {
       ],
     });
 
-    expect(graph && shape(graph.root)).toEqual({
+    expect(graph && shape(graph)).toEqual({
       "Build the graph:running": [
         "Read code:completed",
         "Write code:running",
@@ -111,8 +116,20 @@ describe("deriveTaskGraph", () => {
         },
       ],
     });
-    expect(graph?.root.progress).toBeCloseTo(3 / 6);
-    expect(graph?.running.map((node) => node.label)).toEqual(["Write code", "lead", "review"]);
+    expect(graph?.progress).toBeCloseTo(3 / 6);
+    const [lead, review] = graph?.children.slice(3) ?? [];
+    expect(lead).toMatchObject({
+      activity: "Reading the tests",
+      leafCount: 1,
+      completedLeafCount: 1,
+      timing: { status: "running", completedAt: null },
+    });
+    expect(lead?.children[0]).toMatchObject({
+      activity: null,
+      leafCount: 0,
+      timing: { status: "completed", completedAt: DateTime.formatIso(at(9)) },
+    });
+    expect(review).toMatchObject({ leafCount: 2, completedLeafCount: 1 });
   });
 
   it("follows the newest started turn, stops the step it left running, and keeps a stepless turn", () => {
@@ -135,11 +152,11 @@ describe("deriveTaskGraph", () => {
     };
 
     const graph = deriveTaskGraph(projection);
-    expect(graph && shape(graph.root)).toEqual({
+    expect(graph && shape(graph)).toEqual({
       "Second:stopped": ["Done:completed", "Half:stopped", "Later:pending"],
     });
     const promptOnly = deriveTaskGraph({ ...projection, plans: [] });
-    expect(promptOnly && shape(promptOnly.root)).toBe("Second:stopped");
+    expect(promptOnly && shape(promptOnly)).toBe("Second:stopped");
     expect(promptOnly?.leafCount).toBe(0);
     expect(deriveTaskGraph({ ...projection, runs: [] })).toBeNull();
   });

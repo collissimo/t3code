@@ -13129,5 +13129,8 @@
   "11a5a798041da0a8": "{tokens} tokenów",
   "a54573109f6923ff": "{period}: {tokens} tokenów · {cost}",
   "01bb10bdc8aeb67d": "{period}: {tokens} tokenów",
-  "dadf807b7345a19d": "{provider} nie zgłasza limitów; zliczana jest jego lokalna historia."
+  "dadf807b7345a19d": "{provider} nie zgłasza limitów; zliczana jest jego lokalna historia.",
+  "cd9e0573b4527cba": "Nie rozpoczęto",
+  "9ccf0467940ab333": "Ukończono {done} z {total}",
+  "235f8608ba0289ae": "Prompt"
 }
