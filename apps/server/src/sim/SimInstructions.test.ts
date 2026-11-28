@@ -43,6 +43,8 @@ function makeFixture(files: Readonly<Record<string, string>> = {}) {
   }
   const paths = resolveSimPaths({ harnessDir }, homeDir);
   return {
+    homeDir,
+    harnessDir,
     paths,
     input: (
       overrides: Partial<SimThreadInstructionsInput> & {
@@ -146,6 +148,80 @@ const RULES = `# Agent rules
 `;
 
 describe("buildSimThreadInstructions", () => {
+  it("deduplicates natively loaded rule files for antigravity and codex via symlink or exact content up to 128 KB", () => {
+    using fixture = makeFixture({
+      "AGENTS.md": RULES,
+      "notes/extra.md": "- Extra rule for non-native file.\n",
+    });
+    const geminiDir = NodePath.join(fixture.homeDir, ".gemini");
+    const codexDir = NodePath.join(fixture.homeDir, ".codex");
+    NodeFS.mkdirSync(geminiDir, { recursive: true });
+    NodeFS.mkdirSync(codexDir, { recursive: true });
+    NodeFS.symlinkSync(
+      NodePath.join(fixture.harnessDir, "AGENTS.md"),
+      NodePath.join(geminiDir, "AGENTS.md"),
+    );
+
+    const state = simState([
+      attempt("A1", "Run the focused tests before every push", {
+        observations: [observation("misfired", "gemini-4-neon", "antigravity")],
+      }),
+    ]);
+
+    const antigravity = buildSimThreadInstructions(
+      fixture.input({
+        providerInstanceId: "antigravity",
+        driver: "antigravity",
+        model: "gemini-4-neon",
+        simState: state,
+        sim: { ruleFiles: ["~/.claude/notes/extra.md"] },
+      }),
+    );
+    assert.lengthOf(antigravity, 2);
+    assert.include(antigravity[0], "# Harness rules from `~/.claude/notes/extra.md`");
+    assert.notInclude(antigravity.join("\n"), "~/.claude/AGENTS.md");
+    assert.include(
+      antigravity[1],
+      '"Run the focused tests before every push" (misfired)',
+      "withheld warnings are still collected from natively loaded files",
+    );
+
+    // Codex without ~/.codex/AGENTS.md still receives ~/.claude/AGENTS.md.
+    const codexWithoutNative = buildSimThreadInstructions(
+      fixture.input({ providerInstanceId: "codex", driver: "codex" }),
+    );
+    assert.include(codexWithoutNative[0], "# Harness rules from `~/.claude/AGENTS.md`");
+
+    // Exact UTF-8 copy at ~/.codex/AGENTS.md suppresses double injection; differing copy does not.
+    const codexAgents = NodePath.join(codexDir, "AGENTS.md");
+    NodeFS.writeFileSync(codexAgents, RULES);
+    const codexWithExactCopy = buildSimThreadInstructions(
+      fixture.input({ providerInstanceId: "codex", driver: "codex" }),
+    );
+    assert.lengthOf(codexWithExactCopy, 1);
+    assert.include(codexWithExactCopy[0], GUIDE_HEADING);
+
+    NodeFS.writeFileSync(codexAgents, `${RULES}\n- Codex-only rule.\n`);
+    const codexWithDifferentCopy = buildSimThreadInstructions(
+      fixture.input({ providerInstanceId: "codex", driver: "codex" }),
+    );
+    assert.include(codexWithDifferentCopy[0], "# Harness rules from `~/.claude/AGENTS.md`");
+
+    // Above 128 KB, symlink matches via realpathSync whereas an unlinked exact copy does not.
+    const largeRules = `# Large\n\n${"- Large rule padding line for size threshold.\n".repeat(3_500)}`;
+    assert.isAbove(Buffer.byteLength(largeRules, "utf8"), 128 * 1024);
+    NodeFS.writeFileSync(NodePath.join(fixture.harnessDir, "AGENTS.md"), largeRules);
+    NodeFS.writeFileSync(codexAgents, largeRules);
+    const largeAntigravity = buildSimThreadInstructions(
+      fixture.input({ providerInstanceId: "antigravity", driver: "antigravity" }),
+    );
+    assert.lengthOf(largeAntigravity, 1, "symlinked >128 KB file deduplicates by realpath");
+    const largeCodex = buildSimThreadInstructions(
+      fixture.input({ providerInstanceId: "codex", driver: "codex" }),
+    );
+    assert.isAbove(largeCodex.length, 1, "unlinked >128 KB copy is not deduplicated by content");
+  });
+
   it("never injects rule files into Claude Code, which loads them itself", () => {
     using fixture = makeFixture({ "AGENTS.md": RULES, "sim/sim.jsonl": "" });
     for (const target of [
