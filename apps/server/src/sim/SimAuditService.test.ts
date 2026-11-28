@@ -407,6 +407,53 @@ describe("SimAuditService", () => {
     },
   );
 
+  it.effect("shows which tool calls of a thread failed, and why when the error was kept", () => {
+    const sb = sandbox();
+    return Effect.gen(function* () {
+      yield* seedWorld(sb.harnessDir);
+      yield* seedItem(
+        "thread-codex",
+        "dynamic_tool",
+        {
+          toolName: "mcp__t3-code__sim_write",
+          status: "failed",
+          output: {
+            content:
+              'Error: {"_tag":"OrchestratorMcpFailure","code":"invalid_request","message":"observation: target must be a kebab-case slug"}',
+          },
+        },
+        11,
+      );
+      yield* seedItem(
+        "thread-codex",
+        "dynamic_tool",
+        {
+          toolName: "mcp__t3-code__sim_read",
+          status: "completed",
+          output: { content: "Error: Invalid parameters for tool 'sim_read'" },
+        },
+        11,
+      );
+      yield* seedItem(
+        "thread-codex",
+        "dynamic_tool",
+        { toolName: "Run mcp_t3-code_sim_apply_harness_change", status: "failed" },
+        11,
+      );
+      yield* seedItem("thread-codex", "command_execution", { input: "ls", output: "ok" }, 11);
+      const audit = yield* SimAuditService;
+      const tools = (yield* audit.inspectThread(auditor, "thread-co")).text
+        .split("\n")
+        .filter((line) => line.startsWith("  tool:"));
+      expect(tools.toSorted()).toEqual([
+        "  tool: command(ls)",
+        "  tool: dynamic_tool(Run mcp_t3-code_sim_apply_harness_change) FAILED",
+        "  tool: dynamic_tool(mcp__t3-code__sim_read) FAILED: Invalid parameters for tool 'sim_read'",
+        "  tool: dynamic_tool(mcp__t3-code__sim_write) FAILED: observation: target must be a kebab-case slug",
+      ]);
+    }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
+  });
+
   it.effect("inspects one thread turn by turn and keeps a watermark for the next audit", () => {
     const sb = sandbox();
     return Effect.gen(function* () {

@@ -1668,6 +1668,20 @@ function buildReport(input: ReportInput): SimAuditReport {
   };
 }
 
+/** Marks a failed tool call; MCP clients also report a refusal as a completed call whose content is "Error: …". */
+function failureNote(payload: Data) {
+  const output = payload.output;
+  const content = typeof output === "string" ? output : str(record(output).content);
+  const error =
+    payload.type === "dynamic_tool" && content?.startsWith("Error:") ? content : undefined;
+  if (payload.status !== "failed" && error === undefined) return "";
+  const reason = error ?? content;
+  if (!reason) return " FAILED";
+  const message = /"message":"((?:[^"\\]|\\.)*)"/.exec(reason)?.[1];
+  const text = message?.replace(/\\n/g, " ") ?? reason.replace(/^Error:\s*/, "");
+  return ` FAILED: ${squashText(text, 160)}`;
+}
+
 function renderInspection(
   thread: ThreadRow,
   runRows: ReadonlyArray<RunRow>,
@@ -1731,7 +1745,7 @@ function renderInspection(
       at: item.updated_at,
       order: 2,
       subOrder: item.ordinal,
-      line: `  tool: ${detail}`,
+      line: `  tool: ${detail}${failureNote(payload)}`,
     });
   }
   for (const event of events) {
