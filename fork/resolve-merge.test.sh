@@ -70,6 +70,9 @@ check_repair "parenthesized errors reach Claude" apps/server/src/a.ts "src/a.ts(
 check_repair "pretty errors reach Claude" apps/server/src/a.ts "\033[96msrc/a.ts\033[0m:1:11 - $error"
 check_repair "errors in a package reach Claude" packages/shared/src/a.ts "../../packages/shared/src/a.ts(1,11): $error"
 check_repair "an unknown layout still reaches Claude" apps/server/src/a.ts "error TS2304 in src/a.ts"
+check_repair "a summary table alone reaches Claude" apps/server/src/a.ts \
+  "Found 2 errors in 2 files.\n\nErrors  Files\n     1  src/a.ts:1\n     1  src/keep.tsx:3"
+check_repair "a one-file summary alone reaches Claude" apps/server/src/a.ts "Found 1 error in src/a.ts:1"
 
 # A modify/delete conflict Claude settles with git rm must not break the commit.
 repo="$root/deleted"
