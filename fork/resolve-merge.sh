@@ -95,6 +95,8 @@ broken=()
 # app, and the layout depends on the tool and on whether it prints to a terminal:
 # src/x.ts(12,5): error TS... or src/x.ts:12:5 - error TS...
 # A layout nothing here knows must still reach Claude, so any path on an error line counts.
+# tsgo under vp run can print only its summary (Found 1 error in src/x.ts:12, or an Errors/Files
+# table of `  1  src/x.ts:12` rows) without the error lines themselves.
 blamed_files() {
   local app=$1 log_file=$2 text paths path
   text=$(sed 's/\x1b\[[0-9;]*m//g' "$log_file")
@@ -102,6 +104,10 @@ blamed_files() {
     sed -E 's/[(:].*$//' || true)
   if [[ -z "$paths" ]]; then
     paths=$(grep -E 'error TS[0-9]+' <<<"$text" | grep -oE '[^ :(]+\.[cm]?tsx?' || true)
+  fi
+  if [[ -z "$paths" ]]; then
+    paths=$(grep -oE '^Found [0-9]+ errors? in [^ :]+\.[cm]?tsx?:[0-9]+$|^ +[0-9]+ +[^ :]+\.[cm]?tsx?:[0-9]+$' \
+      <<<"$text" | sed -E 's/:[0-9]+$//; s/.* //' || true)
   fi
   for path in $(sort -u <<<"$paths"); do
     path=$(realpath -m --relative-to=. "apps/$app/$path")

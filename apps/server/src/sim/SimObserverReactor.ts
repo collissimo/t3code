@@ -1,12 +1,13 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodePath from "node:path";
 
-import type {
-  OrchestrationV2AppThread,
-  OrchestrationV2DomainEvent,
-  OrchestrationV2Run,
-  OrchestrationV2TurnItem,
-  ThreadId,
+import {
+  type OrchestrationV2AppThread,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
+  type OrchestrationV2TurnItem,
+  RUN_STOPPED_BY_USER_REASON,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -20,7 +21,6 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import { splitTaskPrompt } from "../mcp/delegatedTaskModes.ts";
-import { USER_STOP_REASON } from "../orchestration-v2/RunExecutionService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
@@ -810,7 +810,7 @@ const make = Effect.gen(function* () {
       const reason = interruptReasons.get(run.id);
       interruptReasons.delete(run.id);
       // An agent or server stop carries its own reason; only a person's stop is a correction.
-      if (reason === undefined || reason === USER_STOP_REASON) {
+      if (reason === undefined || reason === RUN_STOPPED_BY_USER_REASON) {
         remember(interrupted, event.threadId, { ...selection, runId: run.id, reason });
       }
     }

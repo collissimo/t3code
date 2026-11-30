@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import {
   ProjectId,
   RunId,
+  RUN_STOPPED_BY_USER_REASON,
   ThreadId,
   type OrchestrationProjectShell,
   type OrchestrationV2DomainEvent,
@@ -20,7 +21,6 @@ import * as Layer from "effect/Layer";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
-import { USER_STOP_REASON } from "../orchestration-v2/RunExecutionService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   type SimState,
@@ -689,7 +689,7 @@ describe("SimObserverReactor", () => {
   );
 
   it.effect.each([
-    { name: "a person's stop", reason: USER_STOP_REASON, steered: true },
+    { name: "a person's stop", reason: RUN_STOPPED_BY_USER_REASON, steered: true },
     { name: "an unknown stop", reason: undefined, steered: true },
     { name: "an agent's stop", reason: "Stopped by the orchestrator", steered: false },
   ])("interrupted run followed by a new run after $name", ({ reason, steered }) =>
