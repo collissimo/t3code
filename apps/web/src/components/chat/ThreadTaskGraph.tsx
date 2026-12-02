@@ -18,7 +18,7 @@ const STATUS_LABEL = {
   completed: msg("Done"),
   failed: msg("Failed"),
   stopped: msg("Stopped"),
-} satisfies Record<TaskGraphStatus, ReturnType<typeof msg>>;
+} satisfies Record<TaskGraphStatus, string>;
 
 /** The current turn as an outline: the prompt, its to-do steps, and the agents it started. */
 export function ThreadTaskGraph({
@@ -37,7 +37,7 @@ export function ThreadTaskGraph({
   return (
     <ThreadDetailsSection
       headingId="thread-details-task-graph-heading"
-      title={gt("Task progress")}
+      title={gt`Task progress`}
       showHeading={false}
     >
       <div className="flex flex-col gap-1 px-2.5 py-1 text-xs">
@@ -150,10 +150,7 @@ function ChildThreadActivity({
 function Progress({ node }: { readonly node: TaskGraphNode }) {
   const gt = useGT();
   const percent = Math.round(node.progress * 100);
-  const label = gt("{done} of {total} done", {
-    done: node.completedLeafCount,
-    total: node.leafCount,
-  });
+  const label = gt`${{ done: node.completedLeafCount }} of ${{ total: node.leafCount }} done`;
   return (
     <div
       role="progressbar"

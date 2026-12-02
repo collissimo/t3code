@@ -235,6 +235,8 @@ describe("resolveTranscriptCommit", () => {
     ["Hello", "世界", "Hello[STT] 世界"],
     ["Hello", "𝟚", "Hello [STT] 𝟚"],
     ["你好", "世界", "你好[STT] 世界"],
+    ["café", "fermé", "café [STT] fermé"],
+    ["Nghe\u0323\u0302", "An", "Nghe\u0323\u0302 [STT] An"],
   ])(
     "preserves script boundaries with an autodetected language: %s + %s",
     (text, spoken, expected) => {
@@ -257,6 +259,15 @@ describe("resolveTranscriptCommit", () => {
       "Weitere",
       "de_DE",
       "[STT] Weitere Änderungen",
+    ],
+    ["an accented word after the caret in auto", "école", 0, "une", "auto", "[STT] une école"],
+    [
+      "a decomposed transcript in auto",
+      "ouvert",
+      0,
+      "ferme\u0301",
+      "auto",
+      "[STT] ferme\u0301 ouvert",
     ],
     [
       "spaceless Japanese",
