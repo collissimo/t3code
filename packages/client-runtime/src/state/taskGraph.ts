@@ -7,8 +7,7 @@ import type {
 } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
 import * as DateTime from "effect/DateTime";
-import { mFallback, msg } from "gt-i18n";
-import type { MFunctionType } from "gt-i18n/types";
+import { mFallback, msg, type M } from "gt-i18n";
 
 import { formatSubagentDisplayTitle } from "./subagentDisplay.ts";
 import { isoFromEpochMillis, promptTitle, type RuntimeSubagent } from "./subagentRuntime.ts";
@@ -170,7 +169,7 @@ function startOrder(subagent: OrchestrationV2Subagent): number {
  */
 export function deriveTaskGraph(
   projection: Projection,
-  resolve: MFunctionType = mFallback,
+  resolve: M = mFallback,
 ): TaskGraphNode | null {
   const run =
     resolveActiveThreadRun(projection) ??
@@ -245,7 +244,7 @@ export function deriveTaskGraph(
       (message === undefined || message.workflowScript
         ? ""
         : promptTitle(firstLine(message.text))) ||
-      resolve(msg("Prompt", { $context: "the message that started the current turn" })),
+      resolve(msg({ context: "the message that started the current turn" })`Prompt`),
     status: runStatus,
     children,
     timing: {

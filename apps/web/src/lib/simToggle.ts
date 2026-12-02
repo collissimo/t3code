@@ -36,9 +36,7 @@ export async function setSimEnabled(
     return false;
   }
   if (isManagedSettingPath(config.managedPolicy, "sim.enabled")) {
-    warnNotSaved(
-      m(msg("Managed by {organization}.", { organization: config.managedPolicy?.organization })),
-    );
+    warnNotSaved(m(msg`Managed by ${{ organization: config.managedPolicy?.organization }}.`));
     return false;
   }
   const patch: ServerSettingsPatch = { sim: { enabled } };
@@ -49,9 +47,7 @@ export async function setSimEnabled(
   ) {
     warnNotSaved(
       m(
-        msg("This connection lacks permission to change settings on {environment}.", {
-          environment: config.environment.label,
-        }),
+        msg`This connection lacks permission to change settings on ${{ environment: config.environment.label }}.`,
       ),
     );
     return false;
@@ -72,9 +68,7 @@ export async function setSimEnabled(
   if (result.value.sim.enabled !== enabled) {
     warnNotSaved(
       m(
-        msg("This environment does not support this setting. Update T3 Code on {environment}.", {
-          environment: config.environment.label,
-        }),
+        msg`This environment does not support this setting. Update T3 Code on ${{ environment: config.environment.label }}.`,
       ),
     );
     return false;
