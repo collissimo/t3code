@@ -270,7 +270,7 @@ describe("DesktopUpdates", () => {
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
-  it.effect("checks shortly after startup and then every four minutes", () => {
+  it.effect("checks shortly after startup, every four minutes, and after a wake", () => {
     const harness = makeHarness();
 
     return Effect.scoped(
@@ -284,6 +284,54 @@ describe("DesktopUpdates", () => {
         yield* TestClock.adjust("3 minutes");
         assert.equal(harness.checkCount(), 1);
 
+        yield* TestClock.adjust("1 minute");
+        assert.equal(harness.checkCount(), 2);
+
+        harness.emit("resume");
+        yield* TestClock.adjust("15 seconds");
+        assert.equal(harness.checkCount(), 3);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect("keeps an offered update and retries once when a poll fails", () => {
+    let online = true;
+    const harness = makeHarness({
+      checkForUpdates: Effect.suspend(() =>
+        online
+          ? Effect.void
+          : Effect.fail(
+              new ElectronUpdater.ElectronUpdaterCheckForUpdatesError({
+                channel: null,
+                cause: new Error("net::ERR_INTERNET_DISCONNECTED"),
+              }),
+            ),
+      ),
+    });
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-available", {
+          version: "1.2.4",
+          releaseNotes: "## What's changed\n- fix: queued update",
+        });
+        yield* flushCallbacks;
+
+        online = false;
+        yield* TestClock.adjust("15 seconds");
+        assert.equal(harness.checkCount(), 1);
+        const state = yield* updates.getState;
+        assert.equal(state.status, "available");
+        assert.equal(state.availableVersion, "1.2.4");
+        assert.isNull(state.message);
+        assert.lengthOf(state.releaseNotes, 1);
+
+        online = true;
+        yield* TestClock.adjust("2 minutes");
+        assert.equal(harness.checkCount(), 2);
+        // Stays short of the next four-minute poll.
         yield* TestClock.adjust("1 minute");
         assert.equal(harness.checkCount(), 2);
       }),
