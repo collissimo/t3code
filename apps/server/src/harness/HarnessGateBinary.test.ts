@@ -351,6 +351,59 @@ if (input.tool_input.command.includes("--force")) {
     }
   });
 
+  it("ends a hook that hangs or takes too much memory, lets the command pass and logs it", () => {
+    if (!hasCompiler) return;
+
+    const script = NodePath.join(harnessDir, "hooks", "limits-gate.mjs");
+    const marker = NodePath.join(tmpRoot, "hook-got-its-memory");
+    const logPath = NodePath.join(tmpRoot, "hook-limits.log");
+    NodeFS.mkdirSync(NodePath.dirname(script), { recursive: true });
+    const push = (extraEnv: Record<string, string>) =>
+      runGate(
+        {
+          hook_event_name: "PreToolUse",
+          session_id: "sess-hook-limits",
+          tool_name: "Bash",
+          tool_input: { command: "git push origin work" },
+          cwd: tmpRoot,
+        },
+        { SIM_GATE_LOG: logPath, ...extraEnv },
+      );
+    const logEntries = () =>
+      NodeFS.existsSync(logPath)
+        ? NodeFS.readFileSync(logPath, "utf8")
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line) as { outcome: string; file: string })
+        : [];
+
+    try {
+      // A hook that never answers would hold up every shell command.
+      NodeFS.writeFileSync(script, "setInterval(() => {}, 1000);\n");
+      expect(push({ T3_HOOK_TIME_LIMIT_SECONDS: "1" })).toBeNull();
+      expect(logEntries()).toEqual([
+        expect.objectContaining({ outcome: "hook-killed", file: "hooks/limits-gate.mjs" }),
+      ]);
+
+      // 3 GB in one piece: refused under a 2 GB limit, so the hook never gets to leave its mark.
+      NodeFS.writeFileSync(
+        script,
+        `import { writeFileSync } from "node:fs";
+const held = Buffer.alloc(3 * 1024 ** 3);
+writeFileSync(${JSON.stringify(marker)}, String(held.length));
+`,
+      );
+      expect(push({ T3_HOOK_MEMORY_LIMIT_MB: "2048" })).toBeNull();
+      expect(NodeFS.existsSync(marker)).toBe(false);
+      const afterMem = logEntries();
+      expect(afterMem).toHaveLength(2);
+      expect(["hook-killed", "hook-failed"]).toContain(afterMem[1]?.outcome);
+      expect(afterMem[1]?.file).toBe("hooks/limits-gate.mjs");
+    } finally {
+      NodeFS.rmSync(script);
+    }
+  });
+
   it("gates heavy build commands when CPU PSI avg10 exceeds threshold", () => {
     if (!hasCompiler) return;
 
