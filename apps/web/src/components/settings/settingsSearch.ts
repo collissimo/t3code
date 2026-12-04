@@ -645,6 +645,38 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "harness-fast-hooks",
+    title: msg("Fast multi-harness hooks"),
+    to: "/settings/labs",
+    scope: "environment",
+    searchTerms: [
+      msg("beta c binary hooks pretooluse posttooluse claude codex antigravity latency speed"),
+    ],
+  },
+  {
+    id: "harness-slim-workers",
+    title: msg("Slim worker-lane instructions"),
+    to: "/settings/labs",
+    scope: "environment",
+    searchTerms: [msg("beta delegated subagent worker boilerplate prompt cache tokens speed")],
+  },
+  {
+    id: "harness-db-backups",
+    title: msg("Automatic compressed DB backups"),
+    to: "/settings/labs",
+    scope: "environment",
+    searchTerms: [msg("beta sqlite vacuum into zstd backup snapshot statev2 database recovery")],
+  },
+  {
+    id: "harness-psi-gating",
+    title: msg("CPU pressure gating (PSI > 40%)"),
+    to: "/settings/labs",
+    scope: "environment",
+    searchTerms: [
+      msg("beta linux proc pressure cpu psi parallel builds worktree setup throttling"),
+    ],
+  },
+  {
     id: "worktree-fast-checkout",
     title: msg("Fast worktree checkout"),
     to: "/settings/labs",

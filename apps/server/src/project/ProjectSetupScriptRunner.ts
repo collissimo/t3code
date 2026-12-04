@@ -19,6 +19,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as HostPressure from "../persistence/HostPressure.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as ProjectService from "./ProjectService.ts";
@@ -268,6 +269,7 @@ export const make = Effect.gen(function* () {
   const threads = yield* ProjectionStore.ProjectionStoreV2;
   const terminalManager = yield* TerminalManager.TerminalManager;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const hostPressure = yield* Effect.serviceOption(HostPressure.HostPressure);
   const random = yield* SecureRandom.SecureRandom;
   const serviceScope = yield* Effect.scope;
 
@@ -516,6 +518,18 @@ export const make = Effect.gen(function* () {
       return {
         status: "no-script",
       } as const;
+    }
+
+    // Gate parallel worktree setups on Linux CPU PSI so concurrent installs don't thrash the host.
+    if (
+      trigger === "setup" &&
+      Option.isSome(hostPressure) &&
+      settings.harnessPerformance.psiGateThresholdPercent > 0
+    ) {
+      yield* hostPressure.value.waitForCpuHeadroom({
+        thresholdPercent: settings.harnessPerformance.psiGateThresholdPercent,
+        maxWaitMs: 15_000,
+      });
     }
 
     // Earlier settle shells may still run foreground programs; do not type resumed settles into them.

@@ -1,0 +1,276 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+
+const SOURCE_PATH = NodePath.resolve(import.meta.dirname, "../../native/harness-gate.c");
+
+function sha16(text: string): string {
+  return NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
+describe("t3-harness-gate C binary", () => {
+  let tmpRoot = "";
+  let binaryPath = "";
+  let harnessDir = "";
+  let simDir = "";
+  let hasCompiler = false;
+
+  beforeAll(() => {
+    tmpRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-harness-gate-test-"));
+    harnessDir = NodePath.join(tmpRoot, "home", ".claude");
+    simDir = NodePath.join(harnessDir, "sim");
+    NodeFS.mkdirSync(NodePath.join(harnessDir, "notes"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(simDir, "seen"), { recursive: true });
+    NodeFS.writeFileSync(
+      NodePath.join(harnessDir, "notes", "ui.md"),
+      "# UI Rules\nUse crisp visual hierarchy.\n",
+    );
+    NodeFS.writeFileSync(NodePath.join(harnessDir, "AGENTS.md"), "# Rules\n");
+    NodeFS.writeFileSync(NodePath.join(simDir, "sim.json"), '{"head":"genesis"}\n');
+
+    binaryPath = NodePath.join(tmpRoot, "t3-harness-gate");
+    const compile = NodeChildProcess.spawnSync(
+      "cc",
+      ["-O2", "-Wall", "-Wextra", "-Werror", "-o", binaryPath, SOURCE_PATH],
+      { encoding: "utf8" },
+    );
+    hasCompiler = compile.status === 0;
+    if (!hasCompiler && compile.error?.message.includes("ENOENT") !== true) {
+      throw new Error(`Failed to compile harness-gate.c:\n${compile.stderr}`);
+    }
+  });
+
+  afterAll(() => {
+    if (tmpRoot) NodeFS.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const runGate = (payload: unknown, extraEnv: Record<string, string> = {}) => {
+    const res = NodeChildProcess.spawnSync(binaryPath, [], {
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        HOME: NodePath.join(tmpRoot, "home"),
+        SIM_HARNESS: harnessDir,
+        SIM_DIR: simDir,
+        T3_PSI_GATE_THRESHOLD: "0",
+        ...extraEnv,
+      },
+    });
+    expect(res.status).toBe(0);
+    return res.stdout.trim() ? JSON.parse(res.stdout) : null;
+  };
+
+  it("enforces ui-gate once per session across Claude, Codex apply_patch, and Antigravity", () => {
+    if (!hasCompiler) return;
+
+    // Claude: first .tsx Edit denied with ui.md, retry allowed, SessionStart resets
+    const deny1 = runGate({
+      hook_event_name: "PreToolUse",
+      session_id: "sess-ui-1",
+      tool_name: "Edit",
+      tool_input: { file_path: "/tmp/App.tsx" },
+      cwd: "/tmp",
+    });
+    expect(deny1?.hookSpecificOutput?.permissionDecision).toBe("deny");
+    expect(deny1?.hookSpecificOutput?.permissionDecisionReason).toContain(
+      "Use crisp visual hierarchy",
+    );
+
+    const allowRetry = runGate({
+      hook_event_name: "PreToolUse",
+      session_id: "sess-ui-1",
+      tool_name: "Edit",
+      tool_input: { file_path: "/tmp/App.tsx" },
+      cwd: "/tmp",
+    });
+    expect(allowRetry).toBeNull();
+
+    runGate({ hook_event_name: "SessionStart", source: "compact", session_id: "sess-ui-1" });
+    const denyAfterReset = runGate({
+      hook_event_name: "PreToolUse",
+      session_id: "sess-ui-1",
+      tool_name: "Write",
+      tool_input: { file_path: "/tmp/Page.css" },
+      cwd: "/tmp",
+    });
+    expect(denyAfterReset?.hookSpecificOutput?.permissionDecision).toBe("deny");
+
+    // Reading ui.md preemptively satisfies ui-gate for Antigravity
+    const agyRead = runGate({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-agy-1",
+      toolCall: {
+        id: "t1",
+        name: "read_file",
+        args: { Path: NodePath.join(harnessDir, "notes", "ui.md") },
+      },
+      cwd: "/tmp",
+    });
+    expect(agyRead).toEqual({ decision: "allow" });
+    const agyWrite = runGate({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-agy-1",
+      toolCall: { id: "t2", name: "write_file", args: { Path: "/tmp/Button.tsx" } },
+      cwd: "/tmp",
+    });
+    expect(agyWrite).toEqual({ decision: "allow" });
+
+    // Codex apply_patch touching a .tsx file as second file is still caught
+    const codexDeny = runGate({
+      hook_event_name: "PreToolUse",
+      session_id: "sess-codex-ui",
+      tool_name: "apply_patch",
+      tool_input: {
+        patch: "*** Update File: src/util.ts\n@@\n*** Update File: src/View.tsx\n@@\n",
+      },
+      cwd: "/tmp",
+    });
+    expect(codexDeny?.hookSpecificOutput?.permissionDecision).toBe("deny");
+  });
+
+  it("blocks SIM record edits always and gates harness edits until SIM is consulted", () => {
+    if (!hasCompiler) return;
+
+    // Direct sim.json edit always denied (Antigravity dialect)
+    const recDeny = runGate({
+      hookEventName: "PreToolUse",
+      conversationId: "conv-sim-1",
+      toolCall: {
+        id: "t1",
+        name: "edit_file",
+        args: { Path: NodePath.join(simDir, "sim.json") },
+      },
+      cwd: "/tmp",
+    });
+    expect(recDeny?.decision).toBe("deny");
+    expect(recDeny?.reason).toContain("SIM record");
+
+    // Unconsulted AGENTS.md edit denied
+    const agentsPath = NodePath.join(harnessDir, "AGENTS.md");
+    const harDeny = runGate({
+      hook_event_name: "PreToolUse",
+      session_id: "sess-sim-2",
+      tool_name: "Edit",
+      tool_input: { file_path: agentsPath },
+      cwd: "/tmp",
+    });
+    expect(harDeny?.hookSpecificOutput?.permissionDecision).toBe("deny");
+
+    // Writing seen marker with a fixed future epoch unlocks edit
+    const seenKey = "cc:sess-sim-2";
+    NodeFS.writeFileSync(
+      NodePath.join(simDir, "seen", `${sha16(seenKey)}.json`),
+      JSON.stringify({ session: seenKey, index_at: 4_102_444_800_000 }),
+    );
+    const harAllow = runGate({
+      hook_event_name: "PreToolUse",
+      session_id: "sess-sim-2",
+      tool_name: "Edit",
+      tool_input: { file_path: agentsPath },
+      cwd: "/tmp",
+    });
+    expect(harAllow).toBeNull();
+  });
+
+  it("enforces verify-gate on git commit while masking heredocs and quoted strings", () => {
+    if (!hasCompiler) return;
+
+    const repoDir = NodePath.join(tmpRoot, "my-repo");
+    NodeFS.mkdirSync(repoDir, { recursive: true });
+    NodeChildProcess.execFileSync("git", ["init", "-q", repoDir]);
+
+    // Heredoc containing 'git commit' must NOT trigger verify-gate
+    const heredocOk = runGate(
+      {
+        hook_event_name: "PreToolUse",
+        session_id: "sess-ver-1",
+        tool_name: "Bash",
+        tool_input: { command: "python3 - <<'EOF'\nprint('git commit -m foo')\nEOF" },
+        cwd: repoDir,
+      },
+      { T3_VERIFY_GATE_MODE: "enforce" },
+    );
+    expect(heredocOk).toBeNull();
+
+    // Unstamped git commit blocked in enforce mode
+    const blocked = runGate(
+      {
+        hook_event_name: "PreToolUse",
+        session_id: "sess-ver-1",
+        tool_name: "Bash",
+        tool_input: { command: 'git commit -m "feat: stuff"' },
+        cwd: repoDir,
+      },
+      { T3_VERIFY_GATE_MODE: "enforce" },
+    );
+    expect(blocked?.hookSpecificOutput?.permissionDecision).toBe("deny");
+
+    // Stamped git commit passes
+    const stamped = runGate(
+      {
+        hook_event_name: "PreToolUse",
+        session_id: "sess-ver-1",
+        tool_name: "Bash",
+        tool_input: { command: 'git commit -m "feat: stuff\n\nVerified: vp test"' },
+        cwd: repoDir,
+      },
+      { T3_VERIFY_GATE_MODE: "enforce" },
+    );
+    expect(stamped).toBeNull();
+  });
+
+  it("gates heavy build commands when CPU PSI avg10 exceeds threshold", () => {
+    if (!hasCompiler) return;
+
+    const psiPath = NodePath.join(tmpRoot, "fake-psi-cpu");
+    const psiLogPath = NodePath.join(tmpRoot, "psi-wait.log");
+    NodeFS.writeFileSync(
+      psiPath,
+      "some avg10=72.50 avg60=55.00 avg300=20.00 total=12345\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    );
+
+    const res = runGate(
+      {
+        hook_event_name: "PreToolUse",
+        session_id: "sess-psi-1",
+        tool_name: "Bash",
+        tool_input: { command: "vp run build" },
+        cwd: "/tmp",
+      },
+      {
+        T3_PSI_PROC_PATH: psiPath,
+        T3_PSI_LOG_PATH: psiLogPath,
+        T3_PSI_GATE_THRESHOLD: "40",
+        T3_PSI_GATE_MAX_WAIT_SECS: "1",
+      },
+    );
+    expect(res).toBeNull();
+    const waitLog = NodeFS.readFileSync(psiLogPath, "utf8");
+    expect(waitLog).toContain("waited=1 avg10=72.50 cmd=vp run build");
+
+    // Non-build command does not wait even under high PSI
+    const psiLog2 = NodePath.join(tmpRoot, "psi-wait-2.log");
+    runGate(
+      {
+        hook_event_name: "PreToolUse",
+        session_id: "sess-psi-1",
+        tool_name: "Bash",
+        tool_input: { command: "git status" },
+        cwd: "/tmp",
+      },
+      {
+        T3_PSI_PROC_PATH: psiPath,
+        T3_PSI_LOG_PATH: psiLog2,
+        T3_PSI_GATE_THRESHOLD: "40",
+        T3_PSI_GATE_MAX_WAIT_SECS: "5",
+      },
+    );
+    expect(NodeFS.existsSync(psiLog2)).toBe(false);
+  });
+});

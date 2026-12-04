@@ -48,6 +48,7 @@ export function LabsSettingsPanel() {
         <SimlockHostsRow />
         <ScriptToolRow />
         <SimRow />
+        <HarnessPerformanceRows />
         <FastWorktreeCheckoutRow />
         <AgentFeedbackRow />
       </SettingsSection>
@@ -396,6 +397,117 @@ function SimRow() {
         />
       }
     />
+  );
+}
+
+function HarnessPerformanceRows() {
+  const searchableSetting = useSearchableSetting();
+  const { targets } = useSettingsScope();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  const perf = settings.harnessPerformance;
+  const mixedHooks =
+    targets.length > 1 &&
+    targets.some(
+      (target) =>
+        target.settings.harnessPerformance.fastHooksEnabled !==
+        targets[0]?.settings.harnessPerformance.fastHooksEnabled,
+    );
+  const mixedSlimWorkers =
+    targets.length > 1 &&
+    targets.some(
+      (target) =>
+        target.settings.harnessPerformance.slimWorkerInstructions !==
+        targets[0]?.settings.harnessPerformance.slimWorkerInstructions,
+    );
+  const mixedBackup =
+    targets.length > 1 &&
+    targets.some(
+      (target) =>
+        target.settings.harnessPerformance.dbBackupEnabled !==
+        targets[0]?.settings.harnessPerformance.dbBackupEnabled,
+    );
+  const mixedPsi =
+    targets.length > 1 &&
+    targets.some(
+      (target) =>
+        target.settings.harnessPerformance.psiGateThresholdPercent > 0 !==
+        (targets[0]?.settings.harnessPerformance.psiGateThresholdPercent ?? 40) > 0,
+    );
+  return (
+    <>
+      <SettingsRow
+        serverScoped
+        {...searchableSetting("harness-fast-hooks")}
+        settingKeys={["harnessPerformance"]}
+        mixed={mixedHooks}
+        description={gt`Sync one compiled native C hook binary across Claude Code, Codex, and Antigravity for UI, commit-verification, SIM, and CPU-pressure gates.`}
+        control={
+          <Switch
+            mixed={mixedHooks}
+            checked={mixedHooks ? false : perf.fastHooksEnabled}
+            onCheckedChange={(checked) =>
+              updateSettings({ harnessPerformance: { fastHooksEnabled: Boolean(checked) } })
+            }
+            aria-label={gt`Fast multi-harness hooks`}
+          />
+        }
+      />
+      <SettingsRow
+        serverScoped
+        {...searchableSetting("harness-slim-workers")}
+        settingKeys={["harnessPerformance"]}
+        mixed={mixedSlimWorkers}
+        description={gt`Use compact worker-lane instructions and skip top-level orchestration and SIM guide boilerplate for delegated subagents across all providers.`}
+        control={
+          <Switch
+            mixed={mixedSlimWorkers}
+            checked={mixedSlimWorkers ? false : perf.slimWorkerInstructions}
+            onCheckedChange={(checked) =>
+              updateSettings({ harnessPerformance: { slimWorkerInstructions: Boolean(checked) } })
+            }
+            aria-label={gt`Slim worker-lane instructions`}
+          />
+        }
+      />
+      <SettingsRow
+        serverScoped
+        {...searchableSetting("harness-db-backups")}
+        settingKeys={["harnessPerformance"]}
+        mixed={mixedBackup}
+        description={gt`Create periodic online SQLite snapshots with VACUUM INTO and zstd compression under a bounded memory cap, pruning older backups automatically.`}
+        control={
+          <Switch
+            mixed={mixedBackup}
+            checked={mixedBackup ? false : perf.dbBackupEnabled}
+            onCheckedChange={(checked) =>
+              updateSettings({ harnessPerformance: { dbBackupEnabled: Boolean(checked) } })
+            }
+            aria-label={gt`Automatic compressed DB backups`}
+          />
+        }
+      />
+      <SettingsRow
+        serverScoped
+        {...searchableSetting("harness-psi-gating")}
+        settingKeys={["harnessPerformance"]}
+        mixed={mixedPsi}
+        description={gt`Pause parallel worktree setup scripts and background database maintenance briefly on Linux when CPU pressure (/proc/pressure/cpu) exceeds 40%.`}
+        control={
+          <Switch
+            mixed={mixedPsi}
+            checked={mixedPsi ? false : perf.psiGateThresholdPercent > 0}
+            onCheckedChange={(checked) =>
+              updateSettings({
+                harnessPerformance: { psiGateThresholdPercent: checked ? 40 : 0 },
+              })
+            }
+            aria-label={gt`CPU pressure gating (PSI > 40%)`}
+          />
+        }
+      />
+    </>
   );
 }
 

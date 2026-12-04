@@ -5,13 +5,16 @@ import * as Random from "effect/Random";
 import * as EnvironmentKeys from "./cloud/environmentKeys.ts";
 import * as AssetSigner from "./assets/AssetSigner.ts";
 import * as WorkspacePreviewRevisions from "./assets/WorkspacePreviewRevisions.ts";
+import * as DatabaseBackup from "./persistence/DatabaseBackup.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
+import * as HostPressure from "./persistence/HostPressure.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as ScheduledRunArchiveReactor from "./scheduledTasks/ScheduledRunArchiveReactor.ts";
 import * as SimAuditService from "./sim/SimAuditService.ts";
+import * as HarnessHooksService from "./harness/HarnessHooksService.ts";
 import * as SimObserverReactor from "./sim/SimObserverReactor.ts";
 import * as SimService from "./sim/SimService.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
@@ -758,6 +761,8 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   DatabaseStorage.layer.pipe(
     Layer.provide(ProjectionMaintenance.layer),
     Layer.provide(layerServerRestart),
+    Layer.provide(HostPressure.layer),
+    Layer.provide(DatabaseBackup.layer),
   ),
   layerThreadPullRequestWorker,
   KeepAwake.layer,
@@ -800,6 +805,21 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       yield* service.start();
     }),
   ).pipe(Layer.provide(SimObserverReactor.layer), Layer.provide(ProjectionStoreV2.layer)),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const service = yield* HarnessHooksService.HarnessHooksService;
+      const summary = yield* service.syncAllHarnesses.pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Failed to sync compiled multi-harness hooks", { cause }).pipe(
+            Effect.as(null),
+          ),
+        ),
+      );
+      if (summary !== null && summary.updated.length > 0) {
+        yield* Effect.logInfo("Synced compiled multi-harness hooks", summary);
+      }
+    }),
+  ).pipe(Layer.provide(HarnessHooksService.layer)),
   Layer.effectDiscard(
     Effect.gen(function* () {
       yield* (yield* OrchestrationMilestones.OrchestrationMilestones).start();

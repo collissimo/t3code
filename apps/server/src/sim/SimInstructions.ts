@@ -47,6 +47,8 @@ export interface SimThreadInstructionsInput extends SimInjectionTarget {
   readonly model: string;
   readonly projectName?: string | undefined;
   readonly simState?: SimState | null | undefined;
+  /** Worker lanes skip the SIM tool/advisor guide to keep delegated prompts lean and startup fast. */
+  readonly workerLane?: boolean | undefined;
 }
 
 function resolveSimInjectionEnabled(input: SimInjectionTarget): boolean {
@@ -574,7 +576,53 @@ export function buildSimThreadInstructions(
     if (!isNative && filtered.blocks.length > 0) files.push({ label, blocks: filtered.blocks });
   }
   const { sections, omitted } = packRuleSections(files, SIM_MAX_INJECTED_SECTIONS - 1);
+  if (input.workerLane === true) {
+    if (withheld.size === 0) return sections;
+    return [
+      ...sections,
+      truncateUtf8(formatWithheldBullet([...withheld.values()]), SIM_SECTION_MAX_UTF8_BYTES),
+    ];
+  }
   return [...sections, simGuideSection(settings, omitted, [...withheld.values()])];
+}
+
+function fileStatFingerprint(path: string): string {
+  try {
+    const st = NodeFS.statSync(path);
+    return `${safeRealpath(path)}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+  } catch {
+    return `${path}:missing`;
+  }
+}
+
+function simStateFingerprint(simState: SimState | null | undefined): string {
+  if (!simState) return "none";
+  let attempts = 0;
+  let observations = 0;
+  for (const problem of simState.problems) {
+    attempts += problem.attempts.length;
+    for (const attempt of problem.attempts) {
+      observations += attempt.observations.length;
+    }
+  }
+  return `${simState.head}:${simState.problems.length}:${attempts}:${observations}`;
+}
+
+function compiledInstructionFingerprint(input: SimThreadInstructionsInput): string {
+  const rulePaths = resolveRuleFilePaths(input.settings, input.paths);
+  const nativePaths = nativeRuleFilePaths(input.driver, input.paths);
+  const advisor = input.settings.advisorModelSelection;
+  return [
+    input.providerInstanceId,
+    input.driver,
+    input.model,
+    input.projectName ?? "",
+    input.workerLane === true ? "worker" : "top",
+    simStateFingerprint(input.simState),
+    advisor ? `${advisor.instanceId}:${advisor.model}` : "none",
+    rulePaths.map(fileStatFingerprint).join("|"),
+    nativePaths.map(fileStatFingerprint).join("|"),
+  ].join("\u0000");
 }
 
 function simInstructionCacheKey(input: {
@@ -584,6 +632,7 @@ function simInstructionCacheKey(input: {
   readonly driver: string;
   readonly model: string;
   readonly projectName?: string | undefined;
+  readonly workerLane?: boolean | undefined;
 }): string {
   return [
     input.threadId,
@@ -592,6 +641,7 @@ function simInstructionCacheKey(input: {
     input.driver,
     input.model,
     input.projectName ?? "",
+    input.workerLane === true ? "worker" : "top",
   ].join("\u0000");
 }
 
@@ -600,39 +650,60 @@ export interface SimInstructionCache {
   readonly resolve: (input: SimThreadInstructionsInput) => ReadonlyArray<string>;
   readonly get: (key: string) => ReadonlyArray<string> | undefined;
   readonly set: (key: string, value: ReadonlyArray<string>) => void;
+  /** Cross-thread compiled rule cache keyed by file mtimes/sizes and SIM state head. */
+  readonly buildCached: (input: SimThreadInstructionsInput) => ReadonlyArray<string>;
 }
 
 export function createSimInstructionCache(
   maxEntries: number = SIM_INSTRUCTION_CACHE_MAX_ENTRIES,
 ): SimInstructionCache {
   const entries = new Map<string, ReadonlyArray<string>>();
-  const get = (key: string): ReadonlyArray<string> | undefined => {
-    const cached = entries.get(key);
+  const compiled = new Map<string, ReadonlyArray<string>>();
+  const compiledMax = Math.max(16, Math.min(128, maxEntries));
+  const getFrom = (map: Map<string, ReadonlyArray<string>>, key: string) => {
+    const cached = map.get(key);
     if (cached !== undefined) {
-      entries.delete(key);
-      entries.set(key, cached);
+      map.delete(key);
+      map.set(key, cached);
     }
     return cached;
   };
-  const set = (key: string, value: ReadonlyArray<string>): void => {
-    entries.delete(key);
-    entries.set(key, value);
-    if (entries.size > maxEntries) {
-      const oldest = entries.keys().next();
-      if (!oldest.done) entries.delete(oldest.value);
+  const setIn = (
+    map: Map<string, ReadonlyArray<string>>,
+    limit: number,
+    key: string,
+    value: ReadonlyArray<string>,
+  ) => {
+    map.delete(key);
+    map.set(key, value);
+    if (map.size > limit) {
+      const oldest = map.keys().next();
+      if (!oldest.done) map.delete(oldest.value);
     }
+  };
+  const get = (key: string) => getFrom(entries, key);
+  const set = (key: string, value: ReadonlyArray<string>) => setIn(entries, maxEntries, key, value);
+  const buildCached = (input: SimThreadInstructionsInput): ReadonlyArray<string> => {
+    if (!resolveSimInjectionEnabled(input)) return [];
+    const fp = compiledInstructionFingerprint(input);
+    const hit = getFrom(compiled, fp);
+    if (hit !== undefined) return hit;
+    const built = buildSimThreadInstructions(input);
+    setIn(compiled, compiledMax, fp, built);
+    return built;
   };
   return {
     get,
     set,
+    buildCached,
     resolve: (input) => {
       // Checked outside the snapshot so turning injection off applies on the next turn.
       if (!resolveSimInjectionEnabled(input)) return [];
-      if (input.threadId === undefined) return buildSimThreadInstructions(input);
+      if (input.threadId === undefined) return buildCached(input);
       const key = simInstructionCacheKey(input);
       const cached = get(key);
       if (cached !== undefined) return cached;
-      const built = buildSimThreadInstructions(input);
+      const built = buildCached(input);
       set(key, built);
       return built;
     },
@@ -653,6 +724,7 @@ export const resolveSimThreadInstructions = (input: {
   readonly providerInstanceId: string;
   readonly driver: string;
   readonly model: string;
+  readonly workerLane?: boolean | undefined;
 }): Effect.Effect<ReadonlyArray<string>> => {
   if (Option.isNone(input.simService)) return Effect.succeed([]);
   if (
@@ -682,12 +754,13 @@ export const resolveSimThreadInstructions = (input: {
       driver: input.driver,
       model: input.model,
       projectName,
+      workerLane: input.workerLane,
     });
     const cached = input.cache.get(key);
     if (cached !== undefined) return cached;
     const snapshot = yield* sim.getStateSnapshot();
     const paths = snapshot?.paths ?? (yield* sim.resolvePaths());
-    const built = buildSimThreadInstructions({
+    const built = input.cache.buildCached({
       settings: input.settings,
       paths,
       threadId: input.threadId,
@@ -697,6 +770,7 @@ export const resolveSimThreadInstructions = (input: {
       model: input.model,
       projectName,
       simState: snapshot?.state ?? null,
+      workerLane: input.workerLane,
     });
     input.cache.set(key, built);
     return built;

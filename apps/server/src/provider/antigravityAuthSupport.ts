@@ -305,9 +305,10 @@ const antigravityUserConfigFiles = [
   ["GEMINI.md"],
   ["config", "skills.json"],
   ["config", "mcp_config.json"],
+  ["config", "hooks.json"],
 ] as const;
 
-/** Private GEMINI_HOME isolates credentials and hooks; link global skills, rules and MCP servers from the real ~/.gemini. */
+/** Private GEMINI_HOME isolates credentials; link global skills, rules, hooks and MCP servers from the real ~/.gemini. */
 const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(function* (input: {
   readonly profileDirectory: string;
   readonly userHome: string;

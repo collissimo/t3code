@@ -16,12 +16,18 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { resolveHostCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as DatabaseBackup from "./DatabaseBackup.ts";
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
+import * as HostPressure from "./HostPressure.ts";
 import { forkParked } from "../serverActivation.ts";
 
 // Bound each reclaim pass to one minute of churn.
 const RECLAIM_PAGES_PER_PASS = 1024;
 const COMPACTION_INTERVAL = Duration.hours(6);
+const DEFAULT_PSI_THRESHOLD_PERCENT = 40;
+const MAINTENANCE_PSI_MAX_WAIT_MS = 30_000;
+const BACKUP_CHECK_INTERVAL = Duration.minutes(30);
 
 export class DatabaseStorage extends Context.Service<
   DatabaseStorage,
@@ -49,6 +55,9 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const hostPressure = yield* Effect.serviceOption(HostPressure.HostPressure);
+  const databaseBackup = yield* Effect.serviceOption(DatabaseBackup.DatabaseBackup);
+  const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const statusRef = yield* SubscriptionRef.make<DatabaseStorageStatus | null>(null);
   const restart = yield* ServerRestart;
   const reclaimFiles = DatabaseMaintenance.reclaimFiles(path, config.dbPath);
@@ -137,11 +146,45 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const readHarnessPerfSettings = Effect.fnUntraced(function* () {
+    if (Option.isNone(serverSettings)) {
+      return {
+        psiGateThresholdPercent: DEFAULT_PSI_THRESHOLD_PERCENT,
+        dbBackupEnabled: true,
+        dbBackupIntervalHours: 4,
+        dbBackupRetentionCount: 5,
+      };
+    }
+    return yield* serverSettings.value.getSettings.pipe(
+      Effect.map((s) => s.harnessPerformance),
+      Effect.orElseSucceed(() => ({
+        psiGateThresholdPercent: DEFAULT_PSI_THRESHOLD_PERCENT,
+        dbBackupEnabled: true,
+        dbBackupIntervalHours: 4,
+        dbBackupRetentionCount: 5,
+      })),
+    );
+  });
+
+  const waitForMaintenanceHeadroom = Effect.fnUntraced(function* () {
+    if (Option.isNone(hostPressure)) return;
+    const perf = yield* readHarnessPerfSettings();
+    if (perf.psiGateThresholdPercent <= 0) return;
+    const waited = yield* hostPressure.value.waitForCpuHeadroom({
+      thresholdPercent: perf.psiGateThresholdPercent,
+      maxWaitMs: MAINTENANCE_PSI_MAX_WAIT_MS,
+    });
+    if (waited.waitedMs > 0) {
+      yield* Effect.logDebug("Deferred database maintenance for CPU PSI headroom", waited);
+    }
+  });
+
   // Even a pass that deletes nothing scans the event store. Persist completion
   // so restarting does not trigger another scan before the six-hour interval.
   // Versioned: a stamp from before passes purged deleted threads must not delay the first purge.
   const compactedAtPath = path.join(path.dirname(config.dbPath), "compacted-at-v2");
   const compact = Effect.gen(function* () {
+    yield* waitForMaintenanceHeadroom();
     let sliceStarted = yield* Clock.monotonicTimeNanos;
     const betweenPages = Effect.gen(function* () {
       const elapsed = (yield* Clock.monotonicTimeNanos) - sliceStarted;
@@ -195,6 +238,44 @@ const make = Effect.gen(function* () {
       ),
     ),
   );
+
+  // Periodic online VACUUM INTO + zstd backup of statev2.sqlite; tracks completion across restarts.
+  const backedUpAtPath = path.join(path.dirname(config.dbPath), "backed-up-at-v2");
+  const maybeBackup = Effect.gen(function* () {
+    if (Option.isNone(databaseBackup) || !doctorTargetsThisDatabase) return;
+    const perf = yield* readHarnessPerfSettings();
+    if (!perf.dbBackupEnabled) return;
+    const intervalMs = Math.max(1, perf.dbBackupIntervalHours) * 60 * 60 * 1000;
+    const now = yield* Clock.currentTimeMillis;
+    const lastBackedUpAt = yield* fs.readFileString(backedUpAtPath).pipe(
+      Effect.map(Number),
+      Effect.orElseSucceed(() => Number.NaN),
+    );
+    if (Number.isFinite(lastBackedUpAt) && now - lastBackedUpAt < intervalMs) return;
+    yield* waitForMaintenanceHeadroom();
+    const res = yield* databaseBackup.value.backupNow({
+      retentionCount: perf.dbBackupRetentionCount,
+    });
+    yield* fs
+      .writeFileString(backedUpAtPath, String(yield* Clock.currentTimeMillis))
+      .pipe(Effect.ignore);
+    yield* Effect.logInfo("Completed online SQLite backup", {
+      backupPath: res.backupPath,
+      codec: res.codec,
+      rawSnapshotBytes: res.rawSnapshotBytes,
+      compressedBytes: res.compressedBytes,
+      prunedCount: res.prunedCount,
+      durationMs: res.durationMs,
+    });
+  }).pipe(Effect.catch((cause) => Effect.logWarning("Online SQLite backup failed", { cause })));
+
+  if (Option.isSome(databaseBackup)) {
+    yield* forkParked(
+      Effect.sleep(Duration.minutes(2)).pipe(
+        Effect.andThen(maybeBackup.pipe(Effect.repeat(Schedule.spaced(BACKUP_CHECK_INTERVAL)))),
+      ),
+    );
+  }
 
   const requestReclaim = Effect.gen(function* () {
     if (restart === null || !doctorTargetsThisDatabase) {
