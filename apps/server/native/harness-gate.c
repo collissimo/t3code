@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -39,6 +40,12 @@
 /* The user's own Node hooks, relative to the harness directory. */
 #define SIM_GATE_HOOK "hooks/sim-gate.mjs"
 #define LIMITS_GATE_HOOK "hooks/limits-gate.mjs"
+/*
+ * What a Node hook may take before it is ended. Node needs between 1 and 2 GB of address space
+ * to start; 4 GB leaves room for that and still stops a hook that reads without end.
+ */
+#define NODE_HOOK_MEMORY_MB 4096
+#define NODE_HOOK_SECONDS 20
 #define MAX_PATH_SEGMENTS 256
 #define MAX_BLOCKS 2
 #define UI_GATE_MAX_AGE_SECS (14LL * 24 * 3600)
@@ -1672,6 +1679,18 @@ static void sim_gate_session_reset(const char *state_dir, const char *session_id
   closedir(d);
 }
 
+static void sim_gate_log(const char *harness, const char *tool, const char *outcome, const char *session_id, const char *file);
+
+/* A whole number from the environment, or `fallback` when it is unset, not a number or out of range. */
+static unsigned long env_number(const char *name, unsigned long fallback, unsigned long min, unsigned long max) {
+  const char *text = getenv(name);
+  if (!text || !*text || text[0] == '-' || text[0] == '+') return fallback;
+  errno = 0;
+  char *end = NULL;
+  unsigned long value = strtoul(text, &end, 10);
+  return (errno == 0 && end && *end == '\0' && value >= min && value <= max) ? value : fallback;
+}
+
 /* True if the text holds `word` on its own, not inside a longer name such as `.github` or `legit`. */
 static bool names_command(const char *text, const char *word) {
   size_t len = strlen(word);
@@ -1687,6 +1706,10 @@ static bool names_command(const char *text, const char *word) {
  * Hands a shell command to one of the user's Node hooks under `<harness>/hooks`, in Claude's
  * payload shape, and relays a denial in the calling harness's dialect. A hook that is not
  * installed has no say. The rules stay in the hook; this only makes it reachable from every harness.
+ *
+ * The hook runs on every shell command, so one that runs away would take the machine with it: a
+ * hook that read /dev/zero whole once took 20 GB of memory and swap. It gets a fixed share of
+ * address space and of time; past either it is ended, the command passes, and the log says so.
  */
 static bool invoke_node_hook(
     const char *script_name,
@@ -1729,6 +1752,10 @@ static bool invoke_node_hook(
     dup2(out_pipe[1], STDOUT_FILENO);
     close(in_pipe[0]); close(in_pipe[1]);
     close(out_pipe[0]); close(out_pipe[1]);
+    rlim_t memory = (rlim_t)env_number("T3_HOOK_MEMORY_LIMIT_MB", NODE_HOOK_MEMORY_MB, 256, 1024 * 1024) * 1024 * 1024;
+    struct rlimit address_space = { memory, memory };
+    setrlimit(RLIMIT_AS, &address_space);
+    alarm((unsigned)env_number("T3_HOOK_TIME_LIMIT_SECONDS", NODE_HOOK_SECONDS, 1, 3600));
     execlp("node", "node", script_path, (char *)NULL);
     _exit(127);
   }
@@ -1754,7 +1781,13 @@ static bool invoke_node_hook(
   }
   close(out_pipe[0]);
   int status = 0;
-  waitpid(pid, &status, 0);
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  /* Ended by a limit, or it crashed: either way this hook had no say, which must not go unnoticed. */
+  if (WIFSIGNALED(status)) {
+    sim_gate_log(harness, "Bash", "hook-killed", session_id, script_name);
+  } else if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+    sim_gate_log(harness, "Bash", "hook-failed", session_id, script_name);
+  }
 
   if (!out.data || out.len == 0) {
     sb_free(&out);
