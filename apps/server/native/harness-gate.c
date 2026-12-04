@@ -1,9 +1,10 @@
 /*
  * t3-harness-gate — Fast single-binary multi-harness lifecycle hook gate.
  *
- * Unifies ui-gate, verify-gate, sim-gate (fast-path + Node oracle fallback for
- * complex Bash edge cases), and Linux CPU PSI (>40%) build-pressure gating in
- * one native C binary (~1-3 ms) across Claude Code, Codex CLI, and Antigravity.
+ * Unifies ui-gate, verify-gate, the file-edit half of sim-gate and Linux CPU PSI
+ * (>40%) build-pressure gating in one native C binary (~1-3 ms) across Claude Code,
+ * Codex CLI, and Antigravity. Shell commands still go to the user's Node hooks
+ * (sim-gate for all of them, limits-gate for git and gh), which it calls itself.
  *
  * Build: cc -O2 -Wall -Wextra -Werror -o t3-harness-gate harness-gate.c
  */
@@ -35,6 +36,9 @@
 #define MAX_JSON_DEPTH 256
 #define UNREADABLE_INPUT_REASON "Blocked: this call is too large, too deeply nested or names too long a path for the harness gate to check. Split it or use a shorter path."
 #define ANTIGRAVITY_NO_OBJECTION "{\"decision\":\"ask\"}"
+/* The user's own Node hooks, relative to the harness directory. */
+#define SIM_GATE_HOOK "hooks/sim-gate.mjs"
+#define LIMITS_GATE_HOOK "hooks/limits-gate.mjs"
 #define MAX_PATH_SEGMENTS 256
 #define MAX_BLOCKS 2
 #define UI_GATE_MAX_AGE_SECS (14LL * 24 * 3600)
@@ -1668,13 +1672,24 @@ static void sim_gate_session_reset(const char *state_dir, const char *session_id
   closedir(d);
 }
 
-/* True if a shell command could possibly touch harness/SIM files or hide writes via scripting. */
+/* True if the text holds `word` on its own, not inside a longer name such as `.github` or `legit`. */
+static bool names_command(const char *text, const char *word) {
+  size_t len = strlen(word);
+  for (const char *p = strstr(text, word); p; p = strstr(p + 1, word)) {
+    bool starts = p == text || !(isalnum((unsigned char)p[-1]) || strchr("_.-", p[-1]));
+    char next = p[len];
+    if (starts && (next == '\0' || !(isalnum((unsigned char)next) || strchr("_.-", next)))) return true;
+  }
+  return false;
+}
+
 /*
- * The Node hook judges every shell command: it works out what a command writes, and it compares
- * the harness and record files before and after, which is what catches a write it could not see
- * coming. A cheaper test in front of it lets exactly those writes through.
+ * Hands a shell command to one of the user's Node hooks under `<harness>/hooks`, in Claude's
+ * payload shape, and relays a denial in the calling harness's dialect. A hook that is not
+ * installed has no say. The rules stay in the hook; this only makes it reachable from every harness.
  */
-static bool invoke_sim_gate_oracle(
+static bool invoke_node_hook(
+    const char *script_name,
     HarnessDialect dialect,
     HookEvent ev,
     const char *session_id,
@@ -1683,7 +1698,7 @@ static bool invoke_sim_gate_oracle(
     const char *cwd,
     const char *harness) {
   char script_path[PATH_BUF_SZ];
-  path_join(script_path, sizeof(script_path), harness, "hooks/sim-gate.mjs");
+  path_join(script_path, sizeof(script_path), harness, script_name);
   struct stat st;
   if (stat(script_path, &st) != 0) return false;
 
@@ -2032,7 +2047,7 @@ int main(int argc, char **argv) {
       path_join(snap_path, sizeof(snap_path), sim_state, snap_name);
       struct stat st;
       if (stat(snap_path, &st) == 0) {
-        invoke_sim_gate_oracle(dialect, ev, session_id.data, tool_use_id.data, command.data, shell_cwd, harness);
+        invoke_node_hook(SIM_GATE_HOOK, dialect, ev, session_id.data, tool_use_id.data, command.data, shell_cwd, harness);
         if (dialect == DIALECT_ANTIGRAVITY) fputs("{}\n", stdout);
         goto cleanup_args;
       }
@@ -2086,12 +2101,22 @@ int main(int argc, char **argv) {
       }
     }
 
-    /* 3. Shell gates: verify-gate (pure C), sim-gate (fast-path + oracle), CPU PSI pressure gate */
+    /* 3. Shell gates: verify-gate (pure C), limits-gate and sim-gate (Node hooks), CPU PSI pressure gate */
     if (kind == TOOL_SHELL && command.data && *command.data) {
       if (run_verify_gate(dialect, harness, session_id.data, command.data, shell_cwd)) {
         goto cleanup_args;
       }
-      if (invoke_sim_gate_oracle(dialect, ev, session_id.data, tool_use_id.data, command.data, shell_cwd, harness)) {
+      /* The limits hook only has rules about git and gh, so no other command pays for starting it. */
+      if ((names_command(command.data, "git") || names_command(command.data, "gh")) &&
+          invoke_node_hook(LIMITS_GATE_HOOK, dialect, ev, session_id.data, tool_use_id.data, command.data, shell_cwd, harness)) {
+        goto cleanup_args;
+      }
+      /*
+       * The SIM hook judges every shell command: it works out what a command writes, and it compares
+       * the harness and record files before and after, which is what catches a write it could not see
+       * coming. A cheaper test in front of it lets exactly those writes through.
+       */
+      if (invoke_node_hook(SIM_GATE_HOOK, dialect, ev, session_id.data, tool_use_id.data, command.data, shell_cwd, harness)) {
         goto cleanup_args;
       }
       maybe_wait_for_cpu_psi(command.data);

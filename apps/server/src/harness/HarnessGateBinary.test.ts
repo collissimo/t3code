@@ -271,6 +271,86 @@ describe("t3-harness-gate C binary", () => {
     NodeFS.rmSync(script);
   });
 
+  it("asks the limits hook about git and gh commands only and relays its denial in each dialect", () => {
+    if (!hasCompiler) return;
+
+    // Stands in for the user's hook: notes what it was asked and denies a forced push.
+    const script = NodePath.join(harnessDir, "hooks", "limits-gate.mjs");
+    const asked = NodePath.join(tmpRoot, "limits-asked.jsonl");
+    NodeFS.mkdirSync(NodePath.dirname(script), { recursive: true });
+    NodeFS.writeFileSync(
+      script,
+      `import { appendFileSync, readFileSync } from "node:fs";
+const input = JSON.parse(readFileSync(0, "utf8"));
+appendFileSync(${JSON.stringify(asked)}, JSON.stringify({ event: input.hook_event_name, command: input.tool_input.command, cwd: input.cwd }) + "\\n");
+if (input.tool_input.command.includes("--force")) {
+  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "no forced pushes" } }));
+}
+`,
+    );
+    const askedCommands = () =>
+      NodeFS.existsSync(asked)
+        ? NodeFS.readFileSync(asked, "utf8")
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line) as { event: string; command: string; cwd: string })
+        : [];
+    const claude = (command: string, event = "PreToolUse") =>
+      runGate({
+        hook_event_name: event,
+        session_id: "sess-limits-1",
+        tool_use_id: "tool-1",
+        tool_name: "Bash",
+        tool_input: { command },
+        cwd: tmpRoot,
+      });
+
+    try {
+      const denied = claude("git push --force origin work");
+      expect(denied?.hookSpecificOutput?.permissionDecision).toBe("deny");
+      expect(denied?.hookSpecificOutput?.permissionDecisionReason).toBe("no forced pushes");
+
+      // Codex names the shell differently and says where the command runs in `workdir`.
+      const codex = runGate({
+        hook_event_name: "PreToolUse",
+        session_id: "sess-limits-2",
+        tool_name: "exec_command",
+        tool_input: { cmd: "git push --force", workdir: "repo-a" },
+        cwd: tmpRoot,
+      });
+      expect(codex?.hookSpecificOutput?.permissionDecision).toBe("deny");
+
+      const agy = runGate({
+        hookEventName: "PreToolUse",
+        conversationId: "conv-limits-1",
+        toolCall: {
+          id: "t1",
+          name: "run_command",
+          args: { CommandLine: "gh pr merge 5 --force", Cwd: NodePath.join(tmpRoot, "repo-b") },
+        },
+      });
+      expect(agy).toEqual({ decision: "deny", reason: "no forced pushes" });
+
+      // The hook finds the repo from where the command runs, so that must reach it.
+      expect(askedCommands().map((entry) => entry.cwd)).toEqual([
+        tmpRoot,
+        NodePath.join(tmpRoot, "repo-a"),
+        NodePath.join(tmpRoot, "repo-b"),
+      ]);
+
+      expect(claude("/usr/bin/git status")).toBeNull();
+      expect(claude("cd repo && (git log -1; gh pr view)")).toBeNull();
+      expect(askedCommands()).toHaveLength(5);
+
+      // Neither a name that merely contains the letters nor a finished command is the hook's business.
+      claude("ls .github legit && cat weigh.txt --force");
+      claude("git push --force origin work", "PostToolUse");
+      expect(askedCommands()).toHaveLength(5);
+    } finally {
+      NodeFS.rmSync(script);
+    }
+  });
+
   it("gates heavy build commands when CPU PSI avg10 exceeds threshold", () => {
     if (!hasCompiler) return;
 

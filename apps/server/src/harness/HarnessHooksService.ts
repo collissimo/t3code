@@ -46,14 +46,19 @@ export interface HarnessSyncSummary {
 type JsonObject = Record<string, unknown>;
 
 const GATE_BINARY_NAME = "t3-harness-gate";
-const LEGACY_NODE_HOOKS = ["ui-gate.mjs", "verify-gate.mjs", "sim-gate.mjs"] as const;
+const LEGACY_NODE_HOOKS = [
+  "ui-gate.mjs",
+  "verify-gate.mjs",
+  "limits-gate.mjs",
+  "sim-gate.mjs",
+] as const;
 type LegacyNodeHook = (typeof LEGACY_NODE_HOOKS)[number];
 type LegacyScripts = Partial<Record<LegacyNodeHook, string>>;
 
 const UI_WRITE_MATCHER = "Write|Edit|Artifact|mcp__t3-code__html_preview|mcp__t3-code__html_render";
 const EDIT_AND_SHELL_MATCHER = "Write|Edit|MultiEdit|Bash";
 const CONTEXT_RESET_MATCHER = "compact|clear";
-// The gate does the work of all three Node hooks, so it listens where any of them did.
+// The gate does or calls the work of every Node hook, so it listens where any of them did.
 const CLAUDE_GATE_MATCHER =
   "Bash|Write|Edit|MultiEdit|Artifact|mcp__t3-code__html_preview|mcp__t3-code__html_render";
 const HOOK_EVENTS = ["PreToolUse", "PostToolUse", "SessionStart"] as const;
@@ -137,6 +142,7 @@ function claudeWithoutGate(
   const user = userHookGroups(existing, isManagedCommand);
   const ui = legacy["ui-gate.mjs"];
   const verify = legacy["verify-gate.mjs"];
+  const limits = legacy["limits-gate.mjs"];
   const sim = legacy["sim-gate.mjs"];
   return withHookEvents(existing, {
     PreToolUse: [
@@ -148,6 +154,7 @@ function claudeWithoutGate(
             { matcher: "Read", hooks: [{ ...node(ui), if: uiRulesRead }] },
           ]),
       ...(verify === undefined ? [] : [{ matcher: "Bash", hooks: [node(verify)] }]),
+      ...(limits === undefined ? [] : [{ matcher: "Bash", hooks: [node(limits)] }]),
       ...(sim === undefined ? [] : [{ matcher: EDIT_AND_SHELL_MATCHER, hooks: [node(sim)] }]),
     ],
     PostToolUse: [
