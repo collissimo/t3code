@@ -392,4 +392,85 @@ describe("buildSimStats hotspots", () => {
     assert.include(text, "## Hotspots");
     assert.include(text, "- none");
   });
+
+  it("tracks removals on probation across open, self-graded, held, and regressed states", () => {
+    const removal = (id: string, overrides: Partial<SimAttempt> = {}) =>
+      attempt(id, {
+        action: "remove",
+        live: false,
+        anchor: null,
+        predicted: ["old-failure"],
+        pending: ["old-failure"],
+        ...overrides,
+      });
+
+    const stats = buildSimStats(
+      simState([
+        problem("P1", "Open removal", [
+          removal("A1", {
+            round: "2026-11-10",
+            observations: [
+              observation("fixed", { by: "t3:author", source: "self", target: "old-failure" }),
+            ],
+          }),
+        ]),
+        problem("P2", "Held removal", [
+          removal("A2", {
+            round: "2026-11-12",
+            observations: [
+              observation("fixed", { by: "t3:other", source: "log", target: "old-failure" }),
+            ],
+          }),
+        ]),
+        problem("P3", "Regressed removal with unpredicted slug", [
+          removal("A3", {
+            round: "2026-11-15",
+            observations: [
+              observation("regressed", { by: "t3:other", source: "user", target: "came-back" }),
+            ],
+          }),
+        ]),
+        problem("P4", "Legacy removal without predictions", [
+          removal("A4", { predicted: [], pending: [] }),
+          removal("A5", {
+            round: "2026-11-14",
+            predicted: [],
+            pending: [],
+            observations: [
+              observation("regressed", { by: "t3:other", source: "log", target: "relapse" }),
+            ],
+          }),
+        ]),
+      ]),
+      {
+        nowMs: NOW,
+        harnessWeight: {
+          files: [{ file: "~/.claude/AGENTS.md", bytes: 2048, estimatedTokens: 586 }],
+          totalBytes: 2048,
+          totalEstimatedTokens: 586,
+          alwaysLoadedLiveRules: 3,
+          onDemandLiveRules: 2,
+        },
+      },
+    );
+
+    assert.deepStrictEqual(
+      stats.removalsOnProbation.map((item) => [item.attemptId, item.status]),
+      [
+        ["A5", "regressed"],
+        ["A3", "regressed"],
+        ["A1", "open"],
+        ["A2", "held"],
+      ],
+    );
+
+    const text = renderSimStats(stats);
+    assert.include(text, "## Harness Weight");
+    assert.include(text, "~/.claude/AGENTS.md: 2.0 KB (2048 B), ~586 tokens");
+    assert.include(text, "Live rules: 3 in always-loaded files, 2 in on-demand files/hooks");
+    assert.include(text, "### Removals on probation");
+    assert.include(text, "- P3 A3 (round 2026-11-15): REGRESSED (regressed)");
+    assert.include(text, "- P1 A1 (round 2026-11-10): open (old-failure)");
+    assert.include(text, "- P2 A2 (round 2026-11-12): held");
+  });
 });

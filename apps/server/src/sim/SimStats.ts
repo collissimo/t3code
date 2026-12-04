@@ -4,6 +4,7 @@ import {
   SIM_RESULTS,
   clipText,
   effectiveHarness,
+  evaluateRemovalProbation,
   ownReport,
   pluralize,
   settlesFix,
@@ -11,10 +12,12 @@ import {
   type SimAttempt,
   type SimObservation,
   type SimProblem,
+  type SimRemovalProbationStatus,
   type SimResult,
   type SimSource,
   type SimState,
 } from "./SimContracts.ts";
+import { renderHarnessWeightLines, type SimHarnessWeightSummary } from "./SimHarnessWeight.ts";
 
 // Pure: derives search hits and scorecard numbers from a SimState. No file I/O.
 
@@ -358,6 +361,15 @@ interface SimUnconfirmedFix {
   readonly date: string;
 }
 
+interface SimRemovalProbationRow {
+  readonly problemId: string;
+  readonly attemptId: string;
+  readonly round: string;
+  readonly status: SimRemovalProbationStatus;
+  readonly pending: ReadonlyArray<string>;
+  readonly failureResults: ReadonlyArray<SimResult>;
+}
+
 interface SimRealWorkCoverage {
   readonly settled: number;
   readonly failed: number;
@@ -376,6 +388,8 @@ interface SimStatsReport {
   readonly recurringFailures: ReadonlyArray<SimRecurringFailure>;
   readonly staleOpen: ReadonlyArray<SimStaleOpen>;
   readonly unconfirmedFixes: ReadonlyArray<SimUnconfirmedFix>;
+  readonly removalsOnProbation: ReadonlyArray<SimRemovalProbationRow>;
+  readonly harnessWeight?: SimHarnessWeightSummary;
   readonly indexTokens?: number;
   readonly fullTokens?: number;
 }
@@ -383,6 +397,7 @@ interface SimStatsReport {
 interface SimStatsOptions {
   readonly staleDays?: number;
   readonly nowMs: number;
+  readonly harnessWeight?: SimHarnessWeightSummary;
   readonly indexTokens?: number;
   readonly fullTokens?: number;
 }
@@ -523,6 +538,15 @@ export function buildSimStats(state: SimState, options: SimStatsOptions): SimSta
         by: item.obs.by,
         date: item.obs.date,
       })),
+    removalsOnProbation: evaluateRemovalProbation(state).map((item) => ({
+      problemId: item.problemId,
+      attemptId: item.attempt.id,
+      round: item.attempt.round,
+      status: item.status,
+      pending: item.pending,
+      failureResults: [...new Set(item.failures.map((obs) => obs.result))],
+    })),
+    ...(options.harnessWeight === undefined ? {} : { harnessWeight: options.harnessWeight }),
     ...(options.indexTokens === undefined ? {} : { indexTokens: options.indexTokens }),
     ...(options.fullTokens === undefined ? {} : { fullTokens: options.fullTokens }),
   };
@@ -565,6 +589,9 @@ export function renderSimStats(report: SimStatsReport): string {
       : [
           `- Token budget: index ${report.indexTokens ?? "n/a"}, full ${report.fullTokens ?? "n/a"}`,
         ]),
+    ...(report.harnessWeight === undefined
+      ? []
+      : ["", "## Harness Weight", ...renderHarnessWeightLines(report.harnessWeight)]),
     "",
     "## By Evidence",
     ...renderRows(report.byEvidence),
@@ -601,6 +628,17 @@ export function renderSimStats(report: SimStatsReport): string {
       report.unconfirmedFixes,
       (item) => `- ${item.problemId} ${item.attemptId}: by ${item.by} on ${item.date}`,
     ),
+    "",
+    "### Removals on probation (accepted remove attempts with predictions or regressions)",
+    ...renderList(report.removalsOnProbation, (item) => {
+      if (item.status === "regressed") {
+        return `- ${item.problemId} ${item.attemptId} (round ${item.round}): REGRESSED (${item.failureResults.join(", ")})`;
+      }
+      if (item.status === "open") {
+        return `- ${item.problemId} ${item.attemptId} (round ${item.round}): open (${clipText(item.pending.join("; "), 120)})`;
+      }
+      return `- ${item.problemId} ${item.attemptId} (round ${item.round}): held`;
+    }),
   ];
   return lines.join("\n");
 }

@@ -158,12 +158,14 @@ const make = Effect.gen(function* () {
     }),
 
     applyHarnessChange: Effect.fn("SimService.applyHarnessChange")(function* (caller, request) {
-      const paths = pathsOf(yield* enabledSettings);
+      const sim = yield* enabledSettings;
+      const paths = pathsOf(sim);
       const allowTmp = SimStore.isTestSimDir(paths);
       const run = attempt(() =>
         SimStore.runApplyHarnessChange(paths, caller, request, {
           classify: (absolute) =>
             classifyHarnessPath(absolute, paths, caller.workspaceRoot, { allowTmp }),
+          ruleFiles: sim.ruleFiles,
         }),
       );
       // A dry run writes nothing, so it needs no lock; a live apply holds it across file edit and journal append.

@@ -9,10 +9,8 @@ import * as Option from "effect/Option";
 import type { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import {
   canonicalHarnessFile,
-  classifyHarnessPath,
   clipText,
-  expandHarnessFile,
-  expandHomeString,
+  resolveAlwaysLoadedRuleFiles,
   type SimAttempt,
   type SimResolvedPaths,
   type SimService,
@@ -492,28 +490,6 @@ function safeRealpath(path: string): string {
   }
 }
 
-function resolveRuleFilePaths(settings: SimSettingsConfig, paths: SimResolvedPaths): Array<string> {
-  const candidates = [
-    NodePath.join(paths.harnessDir, "AGENTS.md"),
-    ...settings.ruleFiles.map((file) =>
-      NodePath.resolve(
-        paths.harnessDir,
-        expandHomeString(expandHarnessFile(file, paths), paths.homeDir),
-      ),
-    ),
-  ];
-  const seen = new Set<string>();
-  const resolved: Array<string> = [];
-  for (const candidate of candidates) {
-    if (!isFile(candidate) || classifyHarnessPath(candidate, paths) === "record") continue;
-    const real = safeRealpath(candidate);
-    if (seen.has(real)) continue;
-    seen.add(real);
-    resolved.push(candidate);
-  }
-  return resolved;
-}
-
 function readRuleFile(path: string): string | undefined {
   try {
     return NodeFS.readFileSync(path, "utf8");
@@ -555,7 +531,7 @@ export function buildSimThreadInstructions(
 ): ReadonlyArray<string> {
   if (!resolveSimInjectionEnabled(input)) return [];
   const { paths, settings } = input;
-  const ruleFilePaths = resolveRuleFilePaths(settings, paths);
+  const ruleFilePaths = resolveAlwaysLoadedRuleFiles(paths, settings.ruleFiles);
   if (ruleFilePaths.length === 0 && !isFile(paths.journalPath)) return [];
 
   const attemptsByFile = indexAttemptsByFile(input.simState, paths);
@@ -609,7 +585,7 @@ function simStateFingerprint(simState: SimState | null | undefined): string {
 }
 
 function compiledInstructionFingerprint(input: SimThreadInstructionsInput): string {
-  const rulePaths = resolveRuleFilePaths(input.settings, input.paths);
+  const rulePaths = resolveAlwaysLoadedRuleFiles(input.paths, input.settings.ruleFiles);
   const nativePaths = nativeRuleFilePaths(input.driver, input.paths);
   const advisor = input.settings.advisorModelSelection;
   return [

@@ -186,6 +186,8 @@ const setup = (options: Setup = {}) => {
                 liveRules: 3,
                 openPredictions: 2,
                 missedLiveRules: 0,
+                openRemovals: 0,
+                regressedRemovals: 0,
               },
               signals: {
                 verbalCorrections: 1,

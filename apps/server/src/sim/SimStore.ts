@@ -32,6 +32,7 @@ import {
   canonicalHarnessFile,
   clipText,
   effectiveHarness,
+  estimateTokens,
   expandHarnessFile,
   expandHomeString,
   isPathWithinRoot,
@@ -65,6 +66,11 @@ import {
   type SimWriteRequest,
   type SimWriteResult,
 } from "./SimContracts.ts";
+import {
+  describeHarnessWeightChange,
+  formatHarnessWeightSummaryLine,
+  measureHarnessWeight,
+} from "./SimHarnessWeight.ts";
 import {
   VALID_STATUS_FILTERS,
   buildSimStats,
@@ -116,7 +122,6 @@ const isText = (value: unknown, min = 1): value is string =>
 const isList = (value: unknown): value is Array<string> =>
   Array.isArray(value) && value.every((item) => typeof item === "string" && item.trim().length > 0);
 const idNumber = (id: string) => Number(String(id).slice(1));
-const estimateTokens = (text: string) => Math.ceil(text.length / 3.5);
 const asData = (value: unknown): Data =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Data) : {};
 
@@ -2554,7 +2559,9 @@ export interface SimReadContext {
   readonly paths: SimResolvedPaths;
   readonly loaded: SimLoaded;
   readonly caller: SimCallerContext;
-  readonly settings: Pick<SimSettingsConfig, "advisorModelSelection">;
+  readonly settings: Pick<SimSettingsConfig, "advisorModelSelection"> & {
+    readonly ruleFiles?: ReadonlyArray<string> | undefined;
+  };
   readonly telemetry: ReadonlyArray<SimTelemetryEvent>;
 }
 
@@ -2651,9 +2658,11 @@ export function runRead(context: SimReadContext, request: SimReadRequest): SimRe
     }
     case "stats": {
       const { index, full } = sizeTokens(state);
+      const harnessWeight = measureHarnessWeight(state, paths, context.settings.ruleFiles);
       const report = buildSimStats(state, {
         nowMs: Date.now(),
         ...(request.staleDays !== undefined ? { staleDays: request.staleDays } : {}),
+        harnessWeight,
         indexTokens: index,
         fullTokens: full,
       });
@@ -2709,7 +2718,7 @@ export function runRead(context: SimReadContext, request: SimReadRequest): SimRe
       return { text };
     }
     case "check":
-      return renderCheck(paths, loaded, health(), request.page);
+      return renderCheck(paths, loaded, health(), request.page, context.settings.ruleFiles);
     case "review":
       return {
         text: renderReview(state, {
@@ -2728,6 +2737,7 @@ function renderCheck(
   loaded: SimLoaded,
   health: SimHarnessHealth,
   page?: number,
+  ruleFiles?: ReadonlyArray<string>,
 ) {
   const { journal, state, healed } = loaded;
   const errors: Array<string> = [];
@@ -2774,6 +2784,7 @@ function renderCheck(
   notes.push(
     `size: index about ${index} tokens (budget ${SIM_INDEX_BUDGET}), everything about ${full} tokens (budget ${SIM_FULL_BUDGET})`,
   );
+  notes.push(formatHarnessWeightSummaryLine(measureHarnessWeight(state, paths, ruleFiles)));
   if (index > SIM_INDEX_BUDGET) {
     notes.push(
       `The index is over its budget: every harness change now reads about ${index} tokens. The budget is the user's to raise; entries are never dropped or lumped to meet it.`,
@@ -2984,6 +2995,19 @@ function prepareAttempt(
     },
     paths,
   );
+  // Live removals stay hypotheses on probation too; applyEvent stays permissive for historical replay.
+  if (data.action === "remove" && data.accepted !== false && data.backfilled !== true) {
+    const removalErrors: Array<string> = [];
+    if (!Array.isArray(data.predicted) || data.predicted.length === 0) {
+      removalErrors.push("predicted is required for remove (the failures that must not come back)");
+    }
+    if (!isText(data.expect)) {
+      removalErrors.push(
+        "expect is required for remove (what confirms the removal held, and what counts as regressed)",
+      );
+    }
+    if (removalErrors.length) throw invalid(removalErrors);
+  }
   const me = [caller.sessionId, caller.alsoSessionId]
     .filter((id): id is string => isText(id))
     .map(bare);
@@ -3432,7 +3456,10 @@ export function runApplyHarnessChange(
   paths: SimResolvedPaths,
   caller: SimCallerContext,
   request: SimApplyHarnessChangeRequest,
-  options: { readonly classify: (absolute: string) => "record" | "harness" | null },
+  options: {
+    readonly classify: (absolute: string) => "record" | "harness" | null;
+    readonly ruleFiles?: ReadonlyArray<string> | undefined;
+  },
 ): SimHarnessChangeOutcome {
   if (SHELL_GLOB.test(request.file)) {
     throw fail("forbidden_path", `${request.file} is a glob pattern; name a single harness file`);
@@ -3517,6 +3544,15 @@ export function runApplyHarnessChange(
     ? (prepared.data.predicted as Array<string>)
     : [];
   const predictionLine = `predicted to fix: ${predicted.join(", ") || "nothing"}${isText(prepared.data.expect) ? `; expect: ${prepared.data.expect}` : ""}`;
+  const weightLine = describeHarnessWeightChange({
+    state: loaded.state,
+    paths,
+    ruleFiles: options.ruleFiles,
+    file,
+    absolutePath: writeTarget,
+    beforeText: current,
+    afterText: next,
+  });
   const preview = diffPreview(current ?? "", next);
   if (request.dryRun === true) {
     return {
@@ -3525,10 +3561,12 @@ export function runApplyHarnessChange(
         file,
         ...(target ? { brief: renderBrief(loaded.state, target), problemId: target.id } : {}),
         predictionLine,
+        weightLine,
         diffPreview: preview,
         text: [
           `dry run: nothing written. ${file} would change and the attempt would be recorded${target ? ` under ${target.id}` : " as a new entry"}.`,
           predictionLine,
+          weightLine,
           preview,
         ].join("\n"),
       },
@@ -3562,8 +3600,9 @@ export function runApplyHarnessChange(
     result: {
       dryRun: false,
       file,
-      text: `${file} changed.\n${reply.text}`,
+      text: `${file} changed.\n${weightLine}\n${reply.text}`,
       predictionLine,
+      weightLine,
       diffPreview: preview,
       ...(reply.problemId ? { problemId: reply.problemId } : {}),
       ...(reply.attemptId ? { attemptId: reply.attemptId } : {}),

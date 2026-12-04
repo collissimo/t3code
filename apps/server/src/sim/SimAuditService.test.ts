@@ -1564,4 +1564,88 @@ describe("SimAuditService", () => {
       expect(report.text).not.toContain('mid-turn: "Start the refactor"');
     }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
   });
+
+  it.effect("surfaces open and regressed removals on probation and harness weight in audit", () => {
+    const sb = sandbox();
+    return Effect.gen(function* () {
+      const sim = yield* SimService;
+      const authorCaller = {
+        sessionId: "t3:thread-rem-author",
+        threadId: ThreadId.make("thread-rem-author"),
+        model: "claude-opus-5-5",
+        driver: "claudeAgent",
+      };
+      const otherCaller = {
+        sessionId: "t3:thread-rem-other",
+        threadId: ThreadId.make("thread-rem-other"),
+        model: "claude-opus-5-5",
+        driver: "claudeAgent",
+      };
+
+      yield* sim.read(authorCaller, { action: "index" });
+      yield* sim.write(authorCaller, {
+        action: "attempt",
+        input: {
+          new: "Agents skip lint before pushing",
+          action: "add",
+          what: "Run lint before push",
+          why: "Lint failed in CI",
+          files: ["~/.claude/AGENTS.md"],
+          anchor: "run the build before you claim done",
+          depends_on: ["model"],
+          predicted: ["unlinted-push"],
+          expect: "No lint failures after push",
+        },
+      });
+      yield* sim.read(authorCaller, { action: "show", ids: ["P1"] });
+      yield* sim.write(authorCaller, {
+        action: "attempt",
+        input: {
+          problem: "P1",
+          action: "remove",
+          what: "Drop lint reminder",
+          why: "Testing whether frontier model runs lint on its own",
+          files: ["~/.claude/AGENTS.md"],
+          supersedes: ["A1"],
+          predicted: ["unlinted-push"],
+          expect: "No unlinted pushes return",
+        },
+      });
+      yield* sim.write(authorCaller, {
+        action: "attempt",
+        input: {
+          new: "Agents ignore schema check",
+          action: "remove",
+          what: "Drop schema reminder",
+          why: "Testing whether frontier model runs schema check on its own",
+          files: ["~/.claude/AGENTS.md"],
+          predicted: ["broken-schema"],
+          expect: "No schema regressions return",
+        },
+      });
+      yield* sim.write(otherCaller, {
+        action: "observe",
+        input: {
+          attempt: "A3",
+          target: "schema-broke-again",
+          result: "regressed",
+          evidence: "Next session broke schema right after rule removal",
+          source: "log",
+        },
+      });
+
+      const audit = yield* SimAuditService;
+      const report = yield* audit.audit(auditor, {
+        since: "2026-11-01",
+        includeClaudeLogs: false,
+      });
+      expect(report.sim.openRemovals).toBe(1);
+      expect(report.sim.regressedRemovals).toBe(1);
+      expect(report.text).toContain("Removals on probation: 1 open, 1 regressed");
+      expect(report.text).toContain("harness weight: 1 always-loaded file");
+      expect(report.text).toContain("REGRESSED REMOVAL A3 (P2,");
+      expect(report.text).toContain("A2 (P1,");
+      expect(report.text).toContain("open: unlinted-push");
+    }).pipe(Effect.provide(sb.layer), Effect.ensuring(Effect.sync(() => sb[Symbol.dispose]())));
+  });
 });

@@ -1265,4 +1265,201 @@ describe("SimStore apply safety", () => {
     expect(NodeFS.readFileSync(agentsPath, "utf8")).toBe(concurrent);
     expect(journal(sb.paths)).toHaveLength(2);
   });
+
+  it("requires predicted and expect for live removals while keeping backfilled removals replayable", () => {
+    using sb = sandbox();
+    sb.harness("AGENTS.md", `- ${RULE}\n`);
+    recordRule(sb.paths);
+    SimStore.runRead(
+      {
+        paths: sb.paths,
+        loaded: SimStore.loadReadOnly(sb.paths),
+        caller: author,
+        settings: { advisorModelSelection: null },
+        telemetry: [],
+      },
+      { action: "show", ids: ["P1"] },
+    );
+
+    const missing = failure(() =>
+      write(sb.paths, author, {
+        action: "attempt",
+        input: {
+          problem: "P1",
+          action: "remove",
+          what: "Drop build rule",
+          why: "Model already checks builds",
+          files: ["~/.claude/AGENTS.md"],
+          supersedes: ["A1"],
+        },
+      }),
+    );
+    expect(missing.code).toBe("validation");
+    expect(missing.problems.join("\n")).toContain("predicted is required for remove");
+    expect(missing.problems.join("\n")).toContain("expect is required for remove");
+
+    // Live accepted removal succeeds with predicted + expect, and regressed surfaces in stats.
+    write(sb.paths, author, {
+      action: "attempt",
+      input: {
+        problem: "P1",
+        action: "remove",
+        what: "Drop build rule",
+        why: "Model already checks builds",
+        files: ["~/.claude/AGENTS.md"],
+        supersedes: ["A1"],
+        predicted: ["unverified-done"],
+        expect: "No unverified done claims; relapse counts as regressed",
+      },
+    });
+    const openStats = SimStore.runRead(
+      {
+        paths: sb.paths,
+        loaded: SimStore.loadReadOnly(sb.paths),
+        caller: reviewer,
+        settings: { advisorModelSelection: null },
+        telemetry: [],
+      },
+      { action: "stats" },
+    );
+    expect(openStats.text).toContain("- P1 A2");
+    expect(openStats.text).toContain("open (unverified-done)");
+
+    write(sb.paths, reviewer, {
+      action: "observe",
+      input: {
+        attempt: "A2",
+        target: "done-without-build",
+        result: "regressed",
+        evidence: "the next session claimed done on a broken build after removal",
+        source: "log",
+      },
+    });
+    const regressedStats = SimStore.runRead(
+      {
+        paths: sb.paths,
+        loaded: SimStore.loadReadOnly(sb.paths),
+        caller: reviewer,
+        settings: { advisorModelSelection: null },
+        telemetry: [],
+      },
+      { action: "stats" },
+    );
+    expect(regressedStats.text).toContain("REGRESSED (regressed)");
+    expect(regressedStats.text).not.toContain("open (unverified-done)");
+
+    // Historical backfilled removal without predicted/expect still works for replay/backfill.
+    SimStore.runRead(
+      {
+        paths: sb.paths,
+        loaded: SimStore.loadReadOnly(sb.paths),
+        caller: author,
+        settings: { advisorModelSelection: null },
+        telemetry: [],
+      },
+      { action: "show", ids: ["P1"] },
+    );
+    write(sb.paths, author, {
+      action: "attempt",
+      input: {
+        problem: "P1",
+        action: "remove",
+        what: "Older removal without prediction",
+        why: "Historical cleanup",
+        files: ["~/.claude/AGENTS.md"],
+        backfilled: true,
+        round: "2026-10-01",
+      },
+    });
+    expect(SimStore.load(sb.paths).journal.broken).toBeNull();
+  });
+
+  it("reports harness weight in stats, check, and applyHarnessChange deltas", () => {
+    using sb = sandbox();
+    sb.harness("AGENTS.md", `- ${RULE}\n`);
+    sb.harness("notes/extra.md", "- Check edge cases in migrations.\n");
+    recordRule(sb.paths);
+    SimStore.runRead(
+      {
+        paths: sb.paths,
+        loaded: SimStore.loadReadOnly(sb.paths),
+        caller: author,
+        settings: { advisorModelSelection: null },
+        telemetry: [],
+      },
+      { action: "show", ids: ["P1"] },
+    );
+    write(sb.paths, author, {
+      action: "attempt",
+      input: {
+        problem: "P1",
+        action: "add",
+        what: "Migration checklist note",
+        why: "Missed migration edge case",
+        files: ["~/.claude/notes/extra.md"],
+        anchor: "Check edge cases in migrations",
+        depends_on: ["model"],
+        predicted: ["migration-miss"],
+        expect: "Migrations checked before done",
+      },
+    });
+
+    const stats = SimStore.runRead(
+      {
+        paths: sb.paths,
+        loaded: SimStore.loadReadOnly(sb.paths),
+        caller: author,
+        settings: { advisorModelSelection: null },
+        telemetry: [],
+      },
+      { action: "stats" },
+    );
+    expect(stats.text).toContain("## Harness Weight");
+    expect(stats.text).toContain("~/.claude/AGENTS.md");
+    expect(stats.text).toContain(
+      "Live rules: 1 in always-loaded files, 1 in on-demand files/hooks",
+    );
+
+    const check = SimStore.runRead(
+      {
+        paths: sb.paths,
+        loaded: SimStore.loadReadOnly(sb.paths),
+        caller: author,
+        settings: { advisorModelSelection: null },
+        telemetry: [],
+      },
+      { action: "check" },
+    );
+    expect(check.text).toContain("harness weight: 1 always-loaded file");
+    expect(check.text).toContain("1 always-loaded vs 1 on-demand live rules");
+
+    const added = "- New always-loaded rule line.\n";
+    const dryAlways = apply(sb, {
+      file: "~/.claude/AGENTS.md",
+      oldText: `- ${RULE}\n`,
+      newText: `- ${RULE}\n${added}`,
+      dryRun: true,
+      attempt: {
+        problem: "P1",
+        anchor: "New always-loaded rule line",
+      },
+    });
+    expect(dryAlways.result.weightLine).toContain(
+      `+${Buffer.byteLength(added, "utf8")} B in an always-loaded file`,
+    );
+    expect(dryAlways.result.text).toContain(dryAlways.result.weightLine!);
+
+    const dryOnDemand = apply(sb, {
+      file: "~/.claude/notes/extra.md",
+      oldText: "- Check edge cases in migrations.\n",
+      newText: "- Check edge cases in migrations.\n- Verify rollback path.\n",
+      dryRun: true,
+      attempt: {
+        problem: "P1",
+        anchor: "Verify rollback path",
+      },
+    });
+    expect(dryOnDemand.result.weightLine).toContain("in an on-demand file");
+    expect(dryOnDemand.result.weightLine).toContain("always-loaded total unchanged");
+  });
 });

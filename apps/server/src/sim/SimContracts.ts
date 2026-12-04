@@ -74,6 +74,8 @@ export const pluralize = (count: number, word: string) =>
 export const clipText = (text: string, max: number) =>
   text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`;
 
+export const estimateTokens = (text: string) => Math.ceil(text.length / 3.5);
+
 export const standing = (attempt: SimAttempt) =>
   attempt.observations.filter((obs) => !obs.retracted);
 
@@ -125,6 +127,62 @@ export function ownReport(
 
 export const settlesFix = (attempt: SimAttempt, obs: SimObservation) =>
   obs.result === "fixed" && !ownReport(attempt, obs);
+
+export type SimRemovalProbationStatus = "regressed" | "open" | "held";
+
+export interface SimRemovalProbation {
+  readonly problemId: string;
+  readonly attempt: SimAttempt;
+  readonly status: SimRemovalProbationStatus;
+  readonly pending: ReadonlyArray<string>;
+  readonly failures: ReadonlyArray<SimObservation>;
+}
+
+const PROBATION_RANK: Readonly<Record<SimRemovalProbationStatus, number>> = {
+  regressed: 0,
+  open: 1,
+  held: 2,
+};
+
+/**
+ * Evaluates accepted, non-retracted `remove` attempts that carry probation predictions or a
+ * failure outcome. Computed from standing observations directly (including `regressed` / `missed`
+ * / `misfired`) so `sim.json` stays byte-identical to standalone `sim.mjs`.
+ */
+export function evaluateRemovalProbation(state: SimState): Array<SimRemovalProbation> {
+  const entries: Array<SimRemovalProbation> = [];
+  for (const problem of state.problems) {
+    for (const attempt of problem.attempts) {
+      if (!attempt.accepted || attempt.retracted || attempt.action !== "remove") continue;
+      const outcomes = standing(attempt);
+      const failures = outcomes.filter((obs) => SIM_FAILURE_RESULTS.has(obs.result));
+      if (attempt.predicted.length === 0 && failures.length === 0) continue;
+      const settled = new Set(
+        outcomes
+          .filter((obs) => obs.target !== undefined && settlesFix(attempt, obs))
+          .map((obs) => obs.target!),
+      );
+      const failedTargets = new Set(
+        failures.filter((obs) => obs.target !== undefined).map((obs) => obs.target!),
+      );
+      const pending = attempt.predicted.filter(
+        (target) => !settled.has(target) && !failedTargets.has(target),
+      );
+      const status: SimRemovalProbationStatus =
+        failures.length > 0 ? "regressed" : pending.length > 0 ? "open" : "held";
+      entries.push({ problemId: problem.id, attempt, status, pending, failures });
+    }
+  }
+  return entries.toSorted((a, b) => {
+    const rank = PROBATION_RANK[a.status] - PROBATION_RANK[b.status];
+    if (rank !== 0) return rank;
+    const roundOrder =
+      a.status === "held"
+        ? b.attempt.round.localeCompare(a.attempt.round)
+        : a.attempt.round.localeCompare(b.attempt.round);
+    return roundOrder || a.attempt.id.localeCompare(b.attempt.id, undefined, { numeric: true });
+  });
+}
 
 /** Journal event format version. Stays 2 for full replay compatibility with standalone sim.mjs. */
 export const SIM_FORMAT = 2;
@@ -381,6 +439,51 @@ export function expandHarnessFile(
     return NodePath.join(paths.homeDir, trimmed.slice(2));
   }
   return trimmed;
+}
+
+function safeRealpath(filePath: string): string {
+  try {
+    return NodeFS.realpathSync(filePath);
+  } catch {
+    return NodePath.resolve(filePath);
+  }
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return NodeFS.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the always-loaded harness rule files (`AGENTS.md` plus configured `ruleFiles`),
+ * deduplicated by realpath and excluding SIM record files.
+ */
+export function resolveAlwaysLoadedRuleFiles(
+  paths: SimResolvedPaths,
+  ruleFiles: ReadonlyArray<string> = [],
+): Array<string> {
+  const candidates = [
+    NodePath.join(paths.harnessDir, "AGENTS.md"),
+    ...ruleFiles.map((file) =>
+      NodePath.resolve(
+        paths.harnessDir,
+        expandHomeString(expandHarnessFile(file, paths), paths.homeDir),
+      ),
+    ),
+  ];
+  const seen = new Set<string>();
+  const resolved: Array<string> = [];
+  for (const candidate of candidates) {
+    if (!isRegularFile(candidate) || classifyHarnessPath(candidate, paths) === "record") continue;
+    const real = safeRealpath(candidate);
+    if (seen.has(real)) continue;
+    seen.add(real);
+    resolved.push(candidate);
+  }
+  return resolved;
 }
 
 function canonicalRealPath(rawPath: string, cwd: string | undefined, homeDir: string): string {
@@ -769,6 +872,7 @@ export interface SimApplyHarnessChangeResult {
   readonly text: string;
   readonly brief?: string | undefined;
   readonly predictionLine?: string | undefined;
+  readonly weightLine?: string | undefined;
   readonly diffPreview?: string | undefined;
   readonly problemId?: string | undefined;
   readonly attemptId?: string | undefined;
@@ -793,6 +897,8 @@ export interface SimAuditReport {
     readonly liveRules: number;
     readonly openPredictions: number;
     readonly missedLiveRules: number;
+    readonly openRemovals: number;
+    readonly regressedRemovals: number;
   };
   readonly signals: {
     readonly verbalCorrections: number;
