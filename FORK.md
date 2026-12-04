@@ -283,6 +283,11 @@ harness's hook input and answers in that harness's format, so the same rules hol
   front of it again without the comparison suite below.
 - `verify-gate.mjs` keeps its switches (`MODE`, `OWNER`, `MAX_BLOCKS`) at the top of its file, and
   the gate reads them from there. `T3_VERIFY_GATE_MODE` and `T3_VERIFY_GATE_OWNER` override them.
+- A `limits-gate.mjs` in the same folder, if there is one, is asked before every shell command that
+  names `git` or `gh`, with Claude's hook input and the directory the command runs in. What it
+  denies is denied in all three harnesses. It is the place for limits one command can break (a
+  forced push, a push to the default branch); the gate holds none of those rules itself. Commands
+  that name neither tool never start it, so it costs nothing elsewhere.
 - The installed server (state in `~/.t3/userdata`) builds the gate with `cc` into
   `~/.local/bin/t3-harness-gate`, again whenever the source changed
   (`t3-harness-gate.source-sha256` beside it names the source it was built from), and wires it into

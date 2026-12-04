@@ -43,7 +43,7 @@ describe("HarnessHooksService", () => {
     NodeFS.writeFileSync(binaryPath, "#!/bin/sh\nexit 0\n");
     const hooksDir = NodePath.join(homeDir, ".claude", "hooks");
     NodeFS.mkdirSync(hooksDir, { recursive: true });
-    for (const name of ["verify-gate.mjs", "sim-gate.mjs"]) {
+    for (const name of ["verify-gate.mjs", "limits-gate.mjs", "sim-gate.mjs"]) {
       NodeFS.writeFileSync(NodePath.join(hooksDir, name), "");
     }
     const claudeSettings = NodePath.join(homeDir, ".claude", "settings.json");
@@ -57,6 +57,7 @@ describe("HarnessHooksService", () => {
               matcher: "Bash",
               hooks: [
                 { type: "command", command: `node ${hooksDir}/verify-gate.mjs` },
+                { type: "command", command: `node ${hooksDir}/limits-gate.mjs` },
                 { type: "command", command: `node ${hooksDir}/sim-gate.mjs` },
                 { type: "command", command: "/usr/local/bin/custom-hook" },
               ],
@@ -146,6 +147,7 @@ describe("HarnessHooksService", () => {
           .filter((group) => (group.matcher ?? "").split("|").includes("Bash"))
           .flatMap((group) => group.hooks.map((hook) => hook.command));
         expect(bashHooks).toContain(`node ${home.hooksDir}/verify-gate.mjs`);
+        expect(bashHooks).toContain(`node ${home.hooksDir}/limits-gate.mjs`);
         expect(bashHooks).toContain(`node ${home.hooksDir}/sim-gate.mjs`);
         // ui-gate.mjs is not on disk here; a hook whose script is missing would fail every call.
         expect(everyCommand.some((command) => command.includes("ui-gate.mjs"))).toBe(false);
