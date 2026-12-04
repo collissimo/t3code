@@ -559,6 +559,30 @@ describe("createSimInstructionCache", () => {
         });
         assert.strictEqual(second, first);
         assert.strictEqual(snapshotReads, 1);
+
+        // A new thread with the same rules & SIM head reuses the compiled cross-thread cache.
+        const anotherThread = yield* resolveSimThreadInstructions({
+          ...base,
+          threadId: ThreadId.make("thread-second"),
+          providerInstanceId: "codex",
+          driver: "codex",
+          model: "gpt-test",
+        });
+        assert.strictEqual(anotherThread, first);
+
+        // Worker lanes omit the SIM tool & advisor guide boilerplate.
+        const worker = yield* resolveSimThreadInstructions({
+          ...base,
+          threadId: ThreadId.make("thread-worker"),
+          providerInstanceId: "codex",
+          driver: "codex",
+          model: "gpt-test",
+          workerLane: true,
+        });
+        assert.isFalse(
+          worker.some((section) => section.includes("## Self-Improvement Memory (SIM)")),
+        );
+        assert.isAbove(worker.length, 0);
       }),
   );
 });

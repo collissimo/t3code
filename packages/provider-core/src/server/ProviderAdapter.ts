@@ -614,6 +614,8 @@ export interface ProviderAdapterV2TurnInput {
   }>;
   /** Trusted instruction sections for this thread's role, such as orchestrator mode. */
   readonly threadInstructions?: ReadonlyArray<string>;
+  /** When true, delegated worker lanes receive slim orchestration instructions instead of top-level boilerplate. */
+  readonly slimWorkerInstructions?: boolean;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<

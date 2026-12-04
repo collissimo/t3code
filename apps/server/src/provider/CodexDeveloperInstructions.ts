@@ -7,6 +7,7 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_SCRIPT_TOOL_INSTRUCTIONS,
   t3CodeOrchestrationSections,
+  t3CodeWorkerOrchestrationSections,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 
 /** Codex silently truncates additionalContext values over 1,000 tokens, counted as UTF-8 bytes / 4. */
@@ -17,6 +18,7 @@ export interface T3CodeToolAvailability {
   readonly device: boolean;
   readonly script?: boolean;
   readonly nativeSubagents?: boolean;
+  readonly slimWorkerInstructions?: boolean;
 }
 
 const normalizeAvailability = (
@@ -50,16 +52,18 @@ export function buildCodexAdditionalContext(
 ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
   const availability = normalizeAvailability(toolsAvailable);
   const tools = toolInstructions(availability);
+  const orchestrationSections =
+    availability.slimWorkerInstructions === true
+      ? t3CodeWorkerOrchestrationSections()
+      : t3CodeOrchestrationSections(availability.nativeSubagents);
   // Split values to fit per-entry caps; number keys because Codex emits them in key order.
   return {
     ...Object.fromEntries(
       // Thread sections sort after the orchestration sections they refine.
-      [...t3CodeOrchestrationSections(availability.nativeSubagents), ...threadInstructions].map(
-        (section, index) => [
-          `t3_code_orchestration_${String(index + 1).padStart(2, "0")}`,
-          { kind: "application" as const, value: section },
-        ],
-      ),
+      [...orchestrationSections, ...threadInstructions].map((section, index) => [
+        `t3_code_orchestration_${String(index + 1).padStart(2, "0")}`,
+        { kind: "application" as const, value: section },
+      ]),
     ),
     t3_code_runtime: {
       kind: "application",

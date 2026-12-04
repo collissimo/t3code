@@ -1609,6 +1609,26 @@ export const ServerSettings = Schema.Struct({
       }),
     ),
   ),
+  /** Cross-harness performance, compiled hook sync, PSI gating, and online DB backups (fork feature). */
+  harnessPerformance: Schema.Struct({
+    fastHooksEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+    slimWorkerInstructions: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+    psiGateThresholdPercent: Schema.Number.pipe(Schema.withDecodingDefault(Effect.succeed(40))),
+    dbBackupEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+    dbBackupIntervalHours: Schema.Int.pipe(Schema.withDecodingDefault(Effect.succeed(4))),
+    dbBackupRetentionCount: Schema.Int.pipe(Schema.withDecodingDefault(Effect.succeed(5))),
+  }).pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed({
+        fastHooksEnabled: true,
+        slimWorkerInstructions: true,
+        psiGateThresholdPercent: 40,
+        dbBackupEnabled: true,
+        dbBackupIntervalHours: 4,
+        dbBackupRetentionCount: 5,
+      }),
+    ),
+  ),
   snoozePresets: SnoozePresetSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SNOOZE_PRESETS)),
   ),
@@ -2091,6 +2111,16 @@ export const ServerSettingsPatch = Schema.Struct({
       ruleFiles: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
       providerOverrides: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, Schema.Boolean)),
       advisorModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+    }),
+  ),
+  harnessPerformance: Schema.optionalKey(
+    Schema.Struct({
+      fastHooksEnabled: Schema.optionalKey(Schema.Boolean),
+      slimWorkerInstructions: Schema.optionalKey(Schema.Boolean),
+      psiGateThresholdPercent: Schema.optionalKey(Schema.Number),
+      dbBackupEnabled: Schema.optionalKey(Schema.Boolean),
+      dbBackupIntervalHours: Schema.optionalKey(Schema.Int),
+      dbBackupRetentionCount: Schema.optionalKey(Schema.Int),
     }),
   ),
   snoozeLimitedThreads: Schema.optionalKey(Schema.Boolean),

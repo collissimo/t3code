@@ -958,6 +958,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly subscriptionSharing?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"];
     readonly threadInstructions?: ProviderAdapter.ProviderAdapterV2TurnInput["threadInstructions"];
+    readonly slimWorkerInstructions?: boolean;
     /** Set only for a model that offers Cyber Access; custom models never do. */
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
@@ -1018,6 +1019,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
               device: input.deviceToolsAvailable ?? false,
               script: input.scriptToolAvailable ?? false,
               nativeSubagents: input.subscriptionSharing !== true,
+              ...(input.slimWorkerInstructions === true ? { slimWorkerInstructions: true } : {}),
             },
             input.threadInstructions,
           )
@@ -8432,6 +8434,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(turnInput.threadInstructions === undefined
                 ? {}
                 : { threadInstructions: turnInput.threadInstructions }),
+              ...(turnInput.slimWorkerInstructions === true
+                ? { slimWorkerInstructions: true }
+                : {}),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
             const pendingTurn = { turnInput, hasPrompt: codexInput.length > 0 };

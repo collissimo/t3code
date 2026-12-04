@@ -35,6 +35,18 @@ export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = `
 ${t3CodeOrchestrationSections().join("\n\n")}
 `;
 
+/** Compact worker-lane instructions (~300 B vs ~3.8 KB): delegated children must not spawn threads/subagents. */
+export const t3CodeWorkerOrchestrationSections = (): ReadonlyArray<string> => [
+  `## T3 Code worker lane
+
+You are a delegated worker subagent. Do the assigned work yourself; start no subagents or new threads unless your task explicitly asks for it. Only use \`preview_*\` or \`html_preview\`/\`html_render\` when your task asks for it. Call \`request_secret\` only for a login, token, PIN, or sudo password that only the user can give.`,
+];
+
+export const T3_CODE_WORKER_ORCHESTRATION_INSTRUCTIONS = `
+
+${t3CodeWorkerOrchestrationSections().join("\n\n")}
+`;
+
 export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
 ## T3 Code browser
@@ -94,6 +106,7 @@ export interface T3AcpInstructionState {
   /** The thread's instruction sections joined by blank lines; omitted when there are none. */
   readonly threadInstructions?: string | undefined;
   readonly toolExposure?: McpToolExposureMode | undefined;
+  readonly slimWorkerInstructions?: boolean | undefined;
 }
 
 const T3_ACP_THREAD_INSTRUCTIONS_REPLACED =
@@ -125,7 +138,9 @@ export function t3AcpPromptWithInstructions(input: {
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     (input.previousState.threadInstructions || undefined) ===
       (input.state.threadInstructions || undefined) &&
-    input.previousState.toolExposure === input.state.toolExposure
+    input.previousState.toolExposure === input.state.toolExposure &&
+    Boolean(input.previousState.slimWorkerInstructions) ===
+      Boolean(input.state.slimWorkerInstructions)
   ) {
     return input.prompt;
   }
@@ -135,9 +150,16 @@ export function t3AcpPromptWithInstructions(input: {
       : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
     ...(input.state.hasT3Mcp
       ? [
-          T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
-          ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
+          ...(input.state.slimWorkerInstructions === true
+            ? [T3_CODE_WORKER_ORCHESTRATION_INSTRUCTIONS.trim()]
+            : [
+                T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
+                ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
+                T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
+              ]),
+          ...(input.state.slimWorkerInstructions === true && input.state.hasDeviceTools
+            ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS]
+            : []),
           ...(input.state.toolExposure === "deferred-proxy"
             ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
             : []),

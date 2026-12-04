@@ -74,6 +74,27 @@ describe("Codex orchestration context", () => {
     // The ACP terminal fallback is ACP-only; Codex agents never need it.
     NodeAssert.ok(!orchestration.includes("acp-mcp-call"));
   });
+
+  it("uses compact worker-lane orchestration instructions when slimWorkerInstructions is set", () => {
+    const full = Object.entries(buildCodexAdditionalContext({ model: "gpt-6.1-sol" }))
+      .filter(([key]) => key.startsWith("t3_code_orchestration_"))
+      .map(([, entry]) => entry.value)
+      .join("\n");
+    const slim = Object.entries(
+      buildCodexAdditionalContext(
+        { model: "gpt-6.1-sol" },
+        { browser: true, device: false, slimWorkerInstructions: true },
+      ),
+    )
+      .filter(([key]) => key.startsWith("t3_code_orchestration_"))
+      .map(([, entry]) => entry.value)
+      .join("\n");
+
+    NodeAssert.ok(slim.includes("delegated worker subagent"));
+    NodeAssert.ok(!slim.includes("t3_thread_launch"));
+    NodeAssert.ok(!slim.includes("t3_environment_links"));
+    NodeAssert.ok(Buffer.byteLength(slim, "utf8") < Buffer.byteLength(full, "utf8") / 4);
+  });
 });
 
 describe("Codex device context", () => {

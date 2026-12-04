@@ -2313,35 +2313,44 @@ export const layer: Layer.Layer<
           mcpAppModelContext,
           input.run.threadId,
         );
-        const threadInstructions = yield* serverSettings.getSettings.pipe(
-          Effect.flatMap((settings) =>
-            Effect.gen(function* () {
-              const orchestrator = isOrchestratorThread(settings, input.appThread.id)
-                ? orchestratorModeInstructions({
-                    workerModel: orchestratorWorkerModelSelection(settings, input.appThread)?.model,
-                  })
-                : [];
-              const simSections = yield* resolveSimThreadInstructions({
-                cache: simInstructionCache,
-                simService,
-                projectStore,
-                settings: settings.sim,
-                threadId: input.appThread.id,
-                projectId: input.appThread.projectId,
-                providerInstanceId: input.modelSelection.instanceId,
-                driver: input.providerThread.driver ?? input.session.driver,
-                model: input.modelSelection.model,
-              });
-              const combined = [...orchestrator, ...simSections];
-              return combined.length === 0 ? undefined : combined;
-            }),
-          ),
-          Effect.catch((cause) =>
-            Effect.logWarning("Failed to read thread instruction settings.", { cause }).pipe(
-              Effect.as(undefined),
+        const { threadInstructions, slimWorkerInstructions } =
+          yield* serverSettings.getSettings.pipe(
+            Effect.flatMap((settings) =>
+              Effect.gen(function* () {
+                const workerLane =
+                  settings.harnessPerformance.slimWorkerInstructions &&
+                  isDelegatedAppThread(input.appThread);
+                const orchestrator = isOrchestratorThread(settings, input.appThread.id)
+                  ? orchestratorModeInstructions({
+                      workerModel: orchestratorWorkerModelSelection(settings, input.appThread)
+                        ?.model,
+                    })
+                  : [];
+                const simSections = yield* resolveSimThreadInstructions({
+                  cache: simInstructionCache,
+                  simService,
+                  projectStore,
+                  settings: settings.sim,
+                  threadId: input.appThread.id,
+                  projectId: input.appThread.projectId,
+                  providerInstanceId: input.modelSelection.instanceId,
+                  driver: input.providerThread.driver ?? input.session.driver,
+                  model: input.modelSelection.model,
+                  workerLane,
+                });
+                const combined = [...orchestrator, ...simSections];
+                return {
+                  threadInstructions: combined.length === 0 ? undefined : combined,
+                  slimWorkerInstructions: workerLane,
+                };
+              }),
             ),
-          ),
-        );
+            Effect.catch((cause) =>
+              Effect.logWarning("Failed to read thread instruction settings.", { cause }).pipe(
+                Effect.as({ threadInstructions: undefined, slimWorkerInstructions: false }),
+              ),
+            ),
+          );
         const turnInput = {
           appThread: input.appThread,
           threadId: input.run.threadId,
@@ -2364,6 +2373,7 @@ export const layer: Layer.Layer<
           runtimePolicy: input.runtimePolicy,
           ...(appContext.length === 0 ? {} : { appContext }),
           ...(threadInstructions === undefined ? {} : { threadInstructions }),
+          ...(slimWorkerInstructions ? { slimWorkerInstructions: true } : {}),
         };
         // Check after the context read: ingestion can settle the run while
         // it awaits. A failed ownership read fails the start below.
