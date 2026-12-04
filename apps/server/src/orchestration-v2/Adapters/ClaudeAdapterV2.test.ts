@@ -427,6 +427,27 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     assert.isUndefined(options.extraArgs?.["dangerously-skip-permissions"]);
   });
 
+  it("keeps the background-wait rule in a delegated worker's short instructions", () => {
+    const systemAppend = (slimWorkerInstructions: boolean) => {
+      const { systemPrompt } = ClaudeAdapterV2.makeClaudeQueryOptions({
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        nativeThreadId: "native-worker-lane",
+        resume: false,
+        cwd: "/workspace",
+        mcpServers: { "t3-code": { type: "http", url: "http://127.0.0.1/mcp" } },
+        slimWorkerInstructions,
+      });
+      return typeof systemPrompt === "object" && "append" in systemPrompt
+        ? (systemPrompt.append ?? "")
+        : "";
+    };
+    const worker = systemAppend(true);
+    // Without it a worker ends its turn over a running test and its parent reads a half result.
+    assert.include(worker, "t3_background_wait");
+    assert.notInclude(worker, "orchestrator_capabilities");
+    assert.isBelow(worker.length, systemAppend(false).length);
+  });
+
   it("passes the thread's other folders and every --add-dir and --plugin-dir launch directory to Claude", () => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,

@@ -807,17 +807,18 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ).pipe(Layer.provide(SimObserverReactor.layer), Layer.provide(ProjectionStoreV2.layer)),
   Layer.effectDiscard(
     Effect.gen(function* () {
+      if (!(yield* HarnessHooksService.servesLiveInstall())) return;
       const service = yield* HarnessHooksService.HarnessHooksService;
-      const summary = yield* service.syncAllHarnesses.pipe(
-        Effect.catch((cause) =>
-          Effect.logWarning("Failed to sync compiled multi-harness hooks", { cause }).pipe(
-            Effect.as(null),
+      // Compiling the gate and asking Codex take seconds; the server must not wait on either.
+      yield* ServerActivation.forkParked(
+        service.syncAllHarnesses.pipe(
+          Effect.tap((summary) =>
+            summary.updated.length > 0 || summary.failed.length > 0 || summary.codexHooksTrusted > 0
+              ? Effect.logInfo("Synced compiled multi-harness hooks", summary)
+              : Effect.void,
           ),
         ),
       );
-      if (summary !== null && summary.updated.length > 0) {
-        yield* Effect.logInfo("Synced compiled multi-harness hooks", summary);
-      }
     }),
   ).pipe(Layer.provide(HarnessHooksService.layer)),
   Layer.effectDiscard(

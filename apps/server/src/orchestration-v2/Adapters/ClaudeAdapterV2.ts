@@ -2801,7 +2801,8 @@ export function makeClaudeQueryOptions(input: {
           (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
             ? ""
             : (input.slimWorkerInstructions === true
-                ? T3_CODE_WORKER_ORCHESTRATION_INSTRUCTIONS
+                ? // A worker that ends its turn over a running command hands back an unfinished result.
+                  T3_CODE_WORKER_ORCHESTRATION_INSTRUCTIONS + CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS
                 : T3_CODE_ORCHESTRATION_INSTRUCTIONS +
                   CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
                   CLAUDE_SEND_TO_USER_INSTRUCTIONS) +

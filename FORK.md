@@ -266,6 +266,69 @@ Code: `apps/server/src/sim/`, `apps/server/src/mcp/toolkits/sim/`,
 `packages/contracts/src/settings.ts` (`sim`),
 `packages/provider-core/src/server/orchestrationInstructions.ts` (ACP thread instructions).
 
+### Hook gate, worker instructions, backups and CPU pressure
+
+Four parts under the server setting `harnessPerformance`, each with a switch in **Settings → Labs**
+(web and desktop; not on mobile, since all four act on the server's own machine).
+
+**Hook gate** (`fastHooksEnabled`). `apps/server/native/harness-gate.c` is one program for the
+PreToolUse, PostToolUse and SessionStart hooks of Claude Code, Codex and Antigravity. It reads each
+harness's hook input and answers in that harness's format, so the same rules hold in all three.
+
+- The rules themselves stay in the Node hooks in `~/.claude/hooks/`. The gate decides alone only
+  where nothing is at stake: a file edit outside the harness, a tool no hook cares about. Every
+  shell command still goes to `sim-gate.mjs`, which compares the harness and record files before
+  and after the command. An earlier version skipped that for commands without a harness keyword
+  and so missed writes through `cd`, a symlink or a build script. Do not put a cheaper test in
+  front of it again without the comparison suite below.
+- `verify-gate.mjs` keeps its switches (`MODE`, `OWNER`, `MAX_BLOCKS`) at the top of its file, and
+  the gate reads them from there. `T3_VERIFY_GATE_MODE` and `T3_VERIFY_GATE_OWNER` override them.
+- The installed server (state in `~/.t3/userdata`) builds the gate with `cc` into
+  `~/.local/bin/t3-harness-gate`, again whenever the source changed
+  (`t3-harness-gate.source-sha256` beside it names the source it was built from), and wires it into
+  `~/.claude/settings.json`, `~/.codex/hooks.json` and `~/.gemini/config/hooks.json`. A CLI archive
+  carries the source in `native/`. Without `cc`, an installed gate keeps running. A development or
+  test server touches none of this.
+- Codex runs a hook only after it was reviewed, and skips an unreviewed one without a word. T3
+  records the review for its own gate hooks through `codex app-server` (`hooks/list`, then
+  `hooks.state` in `config.toml`), never for another command or a repository's hook. Check with
+  `hooks/list`: `trustStatus` must be `trusted`.
+- Antigravity takes a hook's answer as the decision: `allow` approves the call without asking the
+  user, and no answer denies it. The gate answers `ask`, which hands the call back to
+  Antigravity's own permission flow. Under T3, Antigravity runs with a private `GEMINI_HOME`;
+  `config/hooks.json` is linked into it.
+- Off: the gate leaves all three files, and each Node hook whose script is still in
+  `~/.claude/hooks/` is wired into Claude Code again.
+- A call the gate cannot read in full (input over 64 MiB, JSON nested over 256 levels, a path over
+  256 segments) is refused, not passed.
+- The gate was compared against the Node hooks on about 4,000 generated hook calls, and run under
+  ASan and UBSan. That suite needs the user's own hooks, so it is not in this repository; rerun it
+  before changing what the gate decides alone.
+
+**Worker instructions** (`slimWorkerInstructions`). A thread started by `delegate_task` gets a
+short T3 section in place of the orchestration text (delegating, threads, previews), on every
+provider. It keeps the rule to wait for background commands: without it a worker ends its turn over
+a running test and its parent reads a half result. This shortens only T3's own text. The user's
+rule files are loaded by Claude Code and Antigravity themselves and reach every worker in full.
+
+**Database backups** (`dbBackupEnabled`, `dbBackupIntervalHours`, `dbBackupRetentionCount`). The
+server copies `statev2.sqlite` with `VACUUM INTO` in a worker thread, compresses the copy with zstd
+(gzip when zstd is missing) into `backups/` beside the database, and keeps the newest copies. It
+skips a run when less than twice the database size is free. To restore: stop the server, move
+`statev2.sqlite`, `statev2.sqlite-wal` and `statev2.sqlite-shm` aside, run
+`zstd -d backups/statev2-<stamp>.sqlite.zst -o statev2.sqlite`, start the server.
+
+**CPU pressure** (`psiGateThresholdPercent`, Linux only). While `some avg10` in
+`/proc/pressure/cpu` is above the threshold, a worktree setup script waits up to 15 seconds,
+database maintenance up to 30, and the gate holds a build or test command up to 15. The value is
+a 10-second average read when the work starts, so it does not hold back several setups that start
+in the same moment.
+
+Code: `apps/server/native/harness-gate.c`, `apps/server/src/harness/`,
+`apps/server/src/persistence/DatabaseBackup.ts`, `apps/server/src/persistence/HostPressure.ts`,
+`packages/provider-core/src/server/orchestrationInstructions.ts` (worker section),
+`packages/contracts/src/settings.ts` (`harnessPerformance`).
+
 ### Branch name without waiting
 
 Upstream holds a new worktree thread's agent until the AI has named its branch (a Codex or Claude

@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeStreamPromises from "node:stream/promises";
 import * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeZlib from "node:zlib";
@@ -19,7 +20,7 @@ import * as ServerConfig from "../config.ts";
 export class DatabaseBackupError extends Schema.TaggedError<DatabaseBackupError>()(
   "DatabaseBackupError",
   {
-    stage: Schema.Literals(["vacuum", "compress", "finalize", "prune"]),
+    stage: Schema.Literals(["space", "vacuum", "compress", "finalize", "prune"]),
     sourcePath: Schema.String,
     destinationPath: Schema.String,
     cause: Schema.Defect(),
@@ -194,7 +195,19 @@ export class DatabaseBackup extends Context.Service<
   }
 >()("t3/persistence/DatabaseBackup") {}
 
-export const makeForDbPath = Effect.fn("DatabaseBackup.makeForDbPath")(function* (dbPath: string) {
+/** Bytes an unprivileged process may still write under `directory`; `null` when unknown. */
+const readAvailableBytes = (directory: string): Effect.Effect<number | null> =>
+  Effect.promise(() =>
+    NodeFSP.statfs(directory).then(
+      (stats) => stats.bavail * stats.bsize,
+      () => null,
+    ),
+  );
+
+export const makeForDbPath = Effect.fn("DatabaseBackup.makeForDbPath")(function* (
+  dbPath: string,
+  availableBytes: (directory: string) => Effect.Effect<number | null> = readAvailableBytes,
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
 
@@ -233,6 +246,24 @@ export const makeForDbPath = Effect.fn("DatabaseBackup.makeForDbPath")(function*
       ),
     );
     yield* removeAbandonedTemps(backupsDir);
+
+    // The snapshot and its compressed copy sit side by side until the snapshot is removed. A disk
+    // that fills up on the way would stop the live database from writing, so check for room first.
+    const databaseBytes = yield* fs.stat(dbPath).pipe(
+      Effect.map((info) => Number(info.size)),
+      Effect.orElseSucceed(() => 0),
+    );
+    const freeBytes = yield* availableBytes(backupsDir);
+    if (freeBytes !== null && freeBytes < databaseBytes * 2) {
+      return yield* new DatabaseBackupError({
+        stage: "space",
+        sourcePath: dbPath,
+        destinationPath: backupsDir,
+        cause: new Error(
+          `A backup needs ${databaseBytes * 2} free bytes and ${freeBytes} are available.`,
+        ),
+      });
+    }
 
     const dbStem = path.basename(dbPath, path.extname(dbPath));
     const stamp = formatBackupStamp(startedAt);

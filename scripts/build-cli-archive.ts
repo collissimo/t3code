@@ -636,6 +636,12 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   yield* fs.copyFile(builtExecutable, path.join(contentDir, executableName));
   yield* stageWebClient(webClient, path.join(contentDir, "client"));
   yield* fs.copy(resourceMonitorDir, path.join(contentDir, "resource-monitor"));
+  // The server compiles the hook gate on the user's machine, so the archive carries its source.
+  yield* fs.makeDirectory(path.join(contentDir, "native"), { recursive: true });
+  yield* fs.copyFile(
+    path.join(serverDir, "native/harness-gate.c"),
+    path.join(contentDir, "native/harness-gate.c"),
+  );
   yield* stageRuntimeExternals({
     repoRoot,
     stageDir: contentDir,

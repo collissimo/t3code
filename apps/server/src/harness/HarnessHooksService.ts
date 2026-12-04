@@ -1,22 +1,28 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { trustCodexGateHooks } from "./CodexHookTrust.ts";
+
+export type Harness = "claude" | "codex" | "antigravity";
 
 export class HarnessHooksSyncError extends Schema.TaggedError<HarnessHooksSyncError>()(
   "HarnessHooksSyncError",
   {
-    harness: Schema.Literals(["claude", "codex", "antigravity", "binary"]),
+    harness: Schema.Literals(["claude", "codex", "antigravity"]),
     path: Schema.String,
     cause: Schema.Defect(),
   },
@@ -27,183 +33,166 @@ export class HarnessHooksSyncError extends Schema.TaggedError<HarnessHooksSyncEr
 }
 
 export interface HarnessSyncSummary {
+  /** Whether the gate is wired in (`true`) or was taken out (`false`). */
+  readonly enabled: boolean;
   readonly binaryPath: string | null;
-  readonly updated: ReadonlyArray<"claude" | "codex" | "antigravity">;
-  readonly skipped: ReadonlyArray<"claude" | "codex" | "antigravity">;
+  readonly updated: ReadonlyArray<Harness>;
+  readonly skipped: ReadonlyArray<Harness>;
+  readonly failed: ReadonlyArray<Harness>;
+  /** Gate hooks T3 marked as reviewed in Codex, which skips a hook until then. */
+  readonly codexHooksTrusted: number;
 }
 
-interface HookCommandEntry {
-  readonly type: "command";
-  readonly command: string;
-  readonly timeout: number;
-  readonly if?: string;
-}
+type JsonObject = Record<string, unknown>;
 
-interface HookMatcherGroup {
-  readonly matcher?: string;
-  readonly hooks: ReadonlyArray<HookCommandEntry>;
-}
-
-const LEGACY_NODE_HOOKS = ["ui-gate.mjs", "verify-gate.mjs", "sim-gate.mjs"];
 const GATE_BINARY_NAME = "t3-harness-gate";
+const LEGACY_NODE_HOOKS = ["ui-gate.mjs", "verify-gate.mjs", "sim-gate.mjs"] as const;
+type LegacyNodeHook = (typeof LEGACY_NODE_HOOKS)[number];
+type LegacyScripts = Partial<Record<LegacyNodeHook, string>>;
 
-function isManagedHookCommand(command: unknown): boolean {
-  if (typeof command !== "string") return false;
-  if (command.includes(GATE_BINARY_NAME)) return true;
-  return LEGACY_NODE_HOOKS.some((name) => command.includes(name));
-}
+const UI_WRITE_MATCHER = "Write|Edit|Artifact|mcp__t3-code__html_preview|mcp__t3-code__html_render";
+const EDIT_AND_SHELL_MATCHER = "Write|Edit|MultiEdit|Bash";
+const CONTEXT_RESET_MATCHER = "compact|clear";
+// The gate does the work of all three Node hooks, so it listens where any of them did.
+const CLAUDE_GATE_MATCHER =
+  "Bash|Write|Edit|MultiEdit|Artifact|mcp__t3-code__html_preview|mcp__t3-code__html_render";
+const HOOK_EVENTS = ["PreToolUse", "PostToolUse", "SessionStart"] as const;
+type HookEvent = (typeof HOOK_EVENTS)[number];
 
-function stripManagedMatchers(
-  groups: ReadonlyArray<unknown> | undefined,
-): Array<Record<string, unknown>> {
+const isGateCommand = (command: unknown) =>
+  typeof command === "string" && command.includes(GATE_BINARY_NAME);
+const isLegacyCommand = (command: unknown) =>
+  typeof command === "string" && LEGACY_NODE_HOOKS.some((name) => command.includes(name));
+const isManagedCommand = (command: unknown) => isGateCommand(command) || isLegacyCommand(command);
+
+const isObject = (value: unknown): value is JsonObject =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Drops the matching hook commands and any matcher group they leave empty; keeps everything else. */
+function withoutCommands(groups: unknown, drop: (command: unknown) => boolean): Array<JsonObject> {
   if (!Array.isArray(groups)) return [];
-  const kept: Array<Record<string, unknown>> = [];
-  for (const raw of groups) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-    const group = raw as Record<string, unknown>;
+  const kept: Array<JsonObject> = [];
+  for (const group of groups) {
+    if (!isObject(group)) continue;
     const hooks = Array.isArray(group.hooks)
-      ? group.hooks.filter(
-          (h) =>
-            !(
-              h &&
-              typeof h === "object" &&
-              isManagedHookCommand((h as Record<string, unknown>).command)
-            ),
-        )
+      ? group.hooks.filter((hook) => !(isObject(hook) && drop(hook.command)))
       : [];
     if (hooks.length > 0) kept.push({ ...group, hooks });
   }
   return kept;
 }
 
-/**
- * Replaces legacy Node hooks (`ui-gate.mjs`, `verify-gate.mjs`, `sim-gate.mjs`) and previous
- * `t3-harness-gate` entries in Claude Code `settings.json` with a single compiled binary,
- * preserving all unrelated settings and custom user hooks.
- */
-function mergeClaudeHooksSettings(
-  existing: Record<string, unknown>,
-  binaryPath: string,
-  homeDir?: string,
-): Record<string, unknown> {
-  const existingHooks =
-    existing.hooks && typeof existing.hooks === "object" && !Array.isArray(existing.hooks)
-      ? (existing.hooks as Record<string, unknown>)
-      : {};
-  const gate: HookCommandEntry = { type: "command", command: binaryPath, timeout: 25 };
-  const uiRulesPattern = homeDir
-    ? `Read(/${homeDir.replace(/\/+$/, "")}/.claude/notes/ui.md)`
-    : "Read(~/.claude/notes/ui.md)";
+/** Sets the three hook events on a config's `hooks` table. An event left without hooks is removed. */
+function withHookEvents(
+  existing: JsonObject,
+  events: Record<HookEvent, ReadonlyArray<JsonObject>>,
+): JsonObject {
+  const hooks: JsonObject = isObject(existing.hooks) ? { ...existing.hooks } : {};
+  for (const event of HOOK_EVENTS) {
+    if (events[event].length > 0) hooks[event] = events[event];
+    else delete hooks[event];
+  }
+  if (Object.keys(hooks).length === 0 && !isObject(existing.hooks)) return existing;
+  return { ...existing, hooks };
+}
 
-  const preToolUse: Array<Record<string, unknown>> = [
-    ...stripManagedMatchers(existingHooks.PreToolUse as ReadonlyArray<unknown> | undefined),
-    {
-      matcher:
-        "Bash|Write|Edit|MultiEdit|Artifact|mcp__t3-code__html_preview|mcp__t3-code__html_render",
-      hooks: [gate],
-    },
-    {
-      matcher: "Read",
-      hooks: [
-        {
-          ...gate,
-          if: uiRulesPattern,
-        },
-      ],
-    },
-  ];
-
-  const postToolUse: Array<Record<string, unknown>> = [
-    ...stripManagedMatchers(existingHooks.PostToolUse as ReadonlyArray<unknown> | undefined),
-    {
-      matcher: "Write|Edit|MultiEdit|Bash",
-      hooks: [gate],
-    },
-  ];
-
-  const sessionStart: Array<Record<string, unknown>> = [
-    ...stripManagedMatchers(existingHooks.SessionStart as ReadonlyArray<unknown> | undefined),
-    {
-      matcher: "compact|clear",
-      hooks: [gate],
-    },
-  ];
-
+function userHookGroups(
+  existing: JsonObject,
+  drop: (command: unknown) => boolean,
+): Record<HookEvent, Array<JsonObject>> {
+  const hooks = isObject(existing.hooks) ? existing.hooks : {};
   return {
-    ...existing,
-    hooks: {
-      ...existingHooks,
-      PreToolUse: preToolUse,
-      PostToolUse: postToolUse,
-      SessionStart: sessionStart,
-    },
+    PreToolUse: withoutCommands(hooks.PreToolUse, drop),
+    PostToolUse: withoutCommands(hooks.PostToolUse, drop),
+    SessionStart: withoutCommands(hooks.SessionStart, drop),
   };
 }
 
-/**
- * Idempotently configures Codex CLI `~/.codex/hooks.json` with `t3-harness-gate`, preserving any
- * unrelated user hook groups.
- */
-function mergeCodexHooksConfig(
-  existing: Record<string, unknown>,
-  binaryPath: string,
-): Record<string, unknown> {
-  const existingHooks =
-    existing.hooks && typeof existing.hooks === "object" && !Array.isArray(existing.hooks)
-      ? (existing.hooks as Record<string, unknown>)
-      : {};
-  const gate: HookCommandEntry = { type: "command", command: binaryPath, timeout: 25 };
+const gateHook = (binaryPath: string) => ({ type: "command", command: binaryPath, timeout: 25 });
 
-  const preToolUse: Array<HookMatcherGroup | Record<string, unknown>> = [
-    ...stripManagedMatchers(existingHooks.PreToolUse as ReadonlyArray<unknown> | undefined),
-    {
-      matcher: "Bash|shell|exec_command|apply_patch|Write|Edit|Read",
-      hooks: [gate],
-    },
-  ];
-  const postToolUse: Array<HookMatcherGroup | Record<string, unknown>> = [
-    ...stripManagedMatchers(existingHooks.PostToolUse as ReadonlyArray<unknown> | undefined),
-    {
-      matcher: "Bash|shell|exec_command|apply_patch|Write|Edit",
-      hooks: [gate],
-    },
-  ];
-  const sessionStart: Array<HookMatcherGroup | Record<string, unknown>> = [
-    ...stripManagedMatchers(existingHooks.SessionStart as ReadonlyArray<unknown> | undefined),
-    {
-      matcher: "compact|clear",
-      hooks: [gate],
-    },
-  ];
-
-  return {
-    ...existing,
-    hooks: {
-      ...existingHooks,
-      PreToolUse: preToolUse,
-      PostToolUse: postToolUse,
-      SessionStart: sessionStart,
-    },
-  };
+function claudeWithGate(existing: JsonObject, binaryPath: string, uiRulesRead: string): JsonObject {
+  const gate = gateHook(binaryPath);
+  const user = userHookGroups(existing, isManagedCommand);
+  return withHookEvents(existing, {
+    PreToolUse: [
+      ...user.PreToolUse,
+      { matcher: CLAUDE_GATE_MATCHER, hooks: [gate] },
+      {
+        matcher: "Read",
+        hooks: [{ type: gate.type, command: gate.command, if: uiRulesRead, timeout: gate.timeout }],
+      },
+    ],
+    PostToolUse: [...user.PostToolUse, { matcher: EDIT_AND_SHELL_MATCHER, hooks: [gate] }],
+    SessionStart: [...user.SessionStart, { matcher: CONTEXT_RESET_MATCHER, hooks: [gate] }],
+  });
 }
 
-/**
- * Idempotently configures Antigravity CLI `~/.gemini/config/hooks.json` with a named
- * `"t3-harness-gate"` hook block, preserving all other named hook blocks.
- */
-function mergeAntigravityHooksConfig(
-  existing: Record<string, unknown>,
-  binaryPath: string,
-): Record<string, unknown> {
-  const gate = { type: "command", command: binaryPath, timeout: 25 };
+/** Takes the gate out and wires the Node hooks it replaced back in, for each script still on disk. */
+function claudeWithoutGate(
+  existing: JsonObject,
+  legacy: LegacyScripts,
+  uiRulesRead: string,
+): JsonObject {
+  const node = (script: string) => ({ type: "command", command: `node ${script}` });
+  const user = userHookGroups(existing, isManagedCommand);
+  const ui = legacy["ui-gate.mjs"];
+  const verify = legacy["verify-gate.mjs"];
+  const sim = legacy["sim-gate.mjs"];
+  return withHookEvents(existing, {
+    PreToolUse: [
+      ...user.PreToolUse,
+      ...(ui === undefined
+        ? []
+        : [
+            { matcher: UI_WRITE_MATCHER, hooks: [node(ui)] },
+            { matcher: "Read", hooks: [{ ...node(ui), if: uiRulesRead }] },
+          ]),
+      ...(verify === undefined ? [] : [{ matcher: "Bash", hooks: [node(verify)] }]),
+      ...(sim === undefined ? [] : [{ matcher: EDIT_AND_SHELL_MATCHER, hooks: [node(sim)] }]),
+    ],
+    PostToolUse: [
+      ...user.PostToolUse,
+      ...(sim === undefined ? [] : [{ matcher: EDIT_AND_SHELL_MATCHER, hooks: [node(sim)] }]),
+    ],
+    SessionStart: [
+      ...user.SessionStart,
+      ...(ui === undefined ? [] : [{ matcher: CONTEXT_RESET_MATCHER, hooks: [node(ui)] }]),
+      ...(sim === undefined ? [] : [{ matcher: CONTEXT_RESET_MATCHER, hooks: [node(sim)] }]),
+    ],
+  });
+}
+
+function codexWithGate(existing: JsonObject, binaryPath: string): JsonObject {
+  const gate = gateHook(binaryPath);
+  const user = userHookGroups(existing, isGateCommand);
+  return withHookEvents(existing, {
+    PreToolUse: [
+      ...user.PreToolUse,
+      { matcher: "Bash|shell|exec_command|apply_patch|Write|Edit|Read", hooks: [gate] },
+    ],
+    PostToolUse: [
+      ...user.PostToolUse,
+      { matcher: "Bash|shell|exec_command|apply_patch|Write|Edit", hooks: [gate] },
+    ],
+    SessionStart: [...user.SessionStart, { matcher: CONTEXT_RESET_MATCHER, hooks: [gate] }],
+  });
+}
+
+const codexWithoutGate = (existing: JsonObject): JsonObject =>
+  withHookEvents(existing, userHookGroups(existing, isGateCommand));
+
+/** Antigravity keys `hooks.json` by a name per hook set; the gate owns the one named after it. */
+function antigravityWithGate(existing: JsonObject, binaryPath: string): JsonObject {
+  const gate = gateHook(binaryPath);
   return {
     ...existing,
     [GATE_BINARY_NAME]: {
       enabled: true,
       PreToolUse: [
         {
+          // No read tools: the gate must answer every call it sees, and has nothing to say on a read.
           matcher:
-            "run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|read_file|view_file|.*html_preview|.*html_render",
+            "run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|.*html_preview|.*html_render",
           hooks: [gate],
         },
       ],
@@ -219,18 +208,28 @@ function mergeAntigravityHooksConfig(
   };
 }
 
+function antigravityWithoutGate(existing: JsonObject): JsonObject {
+  if (!Object.hasOwn(existing, GATE_BINARY_NAME)) return existing;
+  const { [GATE_BINARY_NAME]: _gate, ...rest } = existing;
+  return rest;
+}
+
 const decodeJsonUnknown = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const encodeJsonPretty = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown, { space: 2 }));
 
-function defaultNativeSourcePath(): string {
-  return NodePath.resolve(import.meta.dirname, "../../native/harness-gate.c");
+/** Where the gate's C source is: in a source checkout, or beside the executable in a CLI archive. */
+function defaultGateSourcePaths(): ReadonlyArray<string> {
+  return [
+    NodePath.resolve(import.meta.dirname, "../../native/harness-gate.c"),
+    NodePath.resolve(import.meta.dirname, "native/harness-gate.c"),
+  ];
 }
 
-const compileGateBinary = (sourcePath: string, targetPath: string): Effect.Effect<boolean, never> =>
+const compileGateBinary = (sourcePath: string, outputPath: string): Effect.Effect<boolean> =>
   Effect.callback<boolean>((resume) => {
     const child = NodeChildProcess.spawn(
       "cc",
-      ["-O2", "-Wall", "-Wextra", "-o", targetPath, sourcePath],
+      ["-O2", "-Wall", "-Wextra", "-o", outputPath, sourcePath],
       { stdio: "ignore" },
     );
     let settled = false;
@@ -249,157 +248,246 @@ const compileGateBinary = (sourcePath: string, targetPath: string): Effect.Effec
 export class HarnessHooksService extends Context.Service<
   HarnessHooksService,
   {
-    /** Resolves (or compiles if missing and a C compiler exists) `t3-harness-gate`. */
+    /** The installed gate, rebuilt first when its source changed. `null` when there is none to run. */
     readonly resolveBinaryPath: Effect.Effect<string | null>;
-    /** Syncs Claude Code, Codex, and Antigravity hook configs when `fastHooksEnabled` is on. */
-    readonly syncAllHarnesses: Effect.Effect<HarnessSyncSummary, HarnessHooksSyncError>;
+    /**
+     * Wires the gate into Claude Code, Codex and Antigravity when `fastHooksEnabled` is on, and
+     * takes it out again when the setting is off.
+     */
+    readonly syncAllHarnesses: Effect.Effect<HarnessSyncSummary>;
   }
 >()("t3/harness/HarnessHooksService") {}
 
-export const makeWithOptions = Effect.fn("HarnessHooksService.makeWithOptions")(
-  function* (options?: {
-    readonly homeDir?: string;
-    readonly sourcePath?: string;
-    readonly binaryPath?: string;
-  }) {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const hostHome = yield* HostProcess.HomeDirectory;
-    const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+export interface HarnessHooksOptions {
+  readonly homeDir?: string;
+  /** The gate's C source. Defaults to the checkout's or the CLI archive's copy. */
+  readonly sourcePath?: string;
+  readonly binaryPath?: string;
+  /** Marks the gate hooks as reviewed in Codex and returns how many; `undefined` skips the step. */
+  readonly trustCodexHooks?:
+    | ((input: { readonly gateCommand: string; readonly cwd: string }) => Effect.Effect<number>)
+    | undefined;
+}
 
-    const homeDir = options?.homeDir ?? hostHome;
-    const sourcePath = options?.sourcePath ?? defaultNativeSourcePath();
-    const targetBinary =
-      options?.binaryPath ?? path.join(homeDir, ".local", "bin", GATE_BINARY_NAME);
+export const makeWithOptions = Effect.fn("HarnessHooksService.makeWithOptions")(function* (
+  options?: HarnessHooksOptions,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const hostHome = yield* HostProcess.HomeDirectory;
+  const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
 
-    const existsSafe = (p: string) => fs.exists(p).pipe(Effect.orElseSucceed(() => false));
+  const homeDir = options?.homeDir ?? hostHome;
+  const sourcePaths =
+    options?.sourcePath === undefined ? defaultGateSourcePaths() : [options.sourcePath];
+  const targetBinary = options?.binaryPath ?? path.join(homeDir, ".local", "bin", GATE_BINARY_NAME);
+  // Records which source the installed binary was built from, so a changed source rebuilds it.
+  const sourceStampPath = `${targetBinary}.source-sha256`;
+  const uiRulesRead = `Read(/${homeDir.replace(/\/+$/, "")}/.claude/notes/ui.md)`;
 
-    const resolveBinaryPath = Effect.fn("HarnessHooksService.resolveBinaryPath")(function* () {
-      if (yield* existsSafe(targetBinary)) return targetBinary;
-      if (!(yield* existsSafe(sourcePath))) return null;
-      yield* fs.makeDirectory(path.dirname(targetBinary), { recursive: true }).pipe(Effect.ignore);
-      const compiled = yield* compileGateBinary(sourcePath, targetBinary);
-      return compiled && (yield* existsSafe(targetBinary)) ? targetBinary : null;
-    });
+  const existsSafe = (p: string) => fs.exists(p).pipe(Effect.orElseSucceed(() => false));
 
-    const readJsonObject = Effect.fnUntraced(function* (filePath: string) {
-      if (!(yield* existsSafe(filePath))) return {} as Record<string, unknown>;
-      const raw = yield* fs.readFileString(filePath);
-      const parsed = yield* decodeJsonUnknown(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : {};
-    });
-
-    const writeIfChanged = Effect.fnUntraced(function* (
-      harness: "claude" | "codex" | "antigravity",
-      filePath: string,
-      nextObj: Record<string, unknown>,
-    ) {
-      const encoded = yield* encodeJsonPretty(nextObj).pipe(
-        Effect.mapError((cause) => new HarnessHooksSyncError({ harness, path: filePath, cause })),
-      );
-      const serialized = `${encoded}\n`;
-      const prev = yield* fs
-        .readFileString(filePath)
-        .pipe(Effect.orElseSucceed((): string | null => null));
-      if (prev === serialized) return false;
-      yield* fs
-        .makeDirectory(path.dirname(filePath), { recursive: true })
-        .pipe(
-          Effect.mapError((cause) => new HarnessHooksSyncError({ harness, path: filePath, cause })),
-        );
-      const tmp = `${filePath}.tmp-${process.pid}`;
-      yield* fs.writeFileString(tmp, serialized).pipe(
-        Effect.andThen(fs.rename(tmp, filePath)),
-        Effect.mapError((cause) => new HarnessHooksSyncError({ harness, path: filePath, cause })),
-      );
-      return true;
-    });
-
-    const syncAllHarnesses = Effect.fn("HarnessHooksService.syncAllHarnesses")(function* () {
-      if (serverSettings._tag === "Some") {
-        const settings = yield* serverSettings.value.getSettings.pipe(
-          Effect.orElseSucceed(() => null),
-        );
-        if (settings !== null && !settings.harnessPerformance.fastHooksEnabled) {
-          return {
-            binaryPath: null,
-            updated: [],
-            skipped: ["claude", "codex", "antigravity"],
-          } satisfies HarnessSyncSummary;
-        }
-      }
-
-      const bin = yield* resolveBinaryPath();
-      if (bin === null) {
+  const readGateSource = Effect.fnUntraced(function* () {
+    for (const candidate of sourcePaths) {
+      const text = yield* fs.readFileString(candidate).pipe(Effect.option);
+      if (Option.isSome(text)) {
         return {
-          binaryPath: null,
-          updated: [],
+          path: candidate,
+          digest: NodeCrypto.createHash("sha256").update(text.value).digest("hex"),
+        };
+      }
+    }
+    return null;
+  });
+
+  const resolveBinaryPath = Effect.fn("HarnessHooksService.resolveBinaryPath")(function* () {
+    const installed = (yield* existsSafe(targetBinary)) ? targetBinary : null;
+    const source = yield* readGateSource();
+    if (source === null) return installed;
+    if (installed !== null) {
+      const builtFrom = yield* fs.readFileString(sourceStampPath).pipe(
+        Effect.map((stamp) => stamp.trim()),
+        Effect.orElseSucceed(() => ""),
+      );
+      if (builtFrom === source.digest) return installed;
+    }
+    yield* fs.makeDirectory(path.dirname(targetBinary), { recursive: true }).pipe(Effect.ignore);
+    const staged = `${targetBinary}.tmp-${process.pid}`;
+    const compiled = yield* compileGateBinary(source.path, staged);
+    // A rename swaps the binary in one step, so a hook that starts mid-update never runs half a file.
+    const swapped =
+      compiled &&
+      (yield* fs.rename(staged, targetBinary).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      ));
+    if (!swapped) {
+      yield* fs.remove(staged, { force: true }).pipe(Effect.ignore);
+      return installed;
+    }
+    yield* fs.writeFileString(sourceStampPath, `${source.digest}\n`).pipe(Effect.ignore);
+    return targetBinary;
+  });
+
+  /** Applies `change` to a JSON config file. Rewrites it only when the parsed content changes. */
+  const rewriteJson = Effect.fnUntraced(function* (
+    harness: Harness,
+    filePath: string,
+    change: (existing: JsonObject) => JsonObject,
+  ) {
+    const fail = (cause: unknown) => new HarnessHooksSyncError({ harness, path: filePath, cause });
+    const raw = yield* fs.readFileString(filePath).pipe(Effect.option);
+    const parsed = Option.isSome(raw)
+      ? yield* decodeJsonUnknown(raw.value).pipe(Effect.mapError(fail))
+      : {};
+    // Anything but an object is not a config this code understands; leave it alone.
+    if (!isObject(parsed)) return false;
+    const encoded = yield* encodeJsonPretty(change(parsed)).pipe(Effect.mapError(fail));
+    if (encoded === (yield* encodeJsonPretty(parsed).pipe(Effect.mapError(fail)))) return false;
+    yield* fs
+      .makeDirectory(path.dirname(filePath), { recursive: true })
+      .pipe(Effect.mapError(fail));
+    const staged = `${filePath}.tmp-${process.pid}`;
+    yield* fs
+      .writeFileString(staged, `${encoded}\n`)
+      .pipe(Effect.andThen(fs.rename(staged, filePath)), Effect.mapError(fail));
+    return true;
+  });
+
+  const legacyScriptsOnDisk = Effect.fnUntraced(function* () {
+    const found: LegacyScripts = {};
+    for (const name of LEGACY_NODE_HOOKS) {
+      const script = path.join(homeDir, ".claude", "hooks", name);
+      if (yield* existsSafe(script)) found[name] = script;
+    }
+    return found;
+  });
+
+  const syncAllHarnesses = Effect.fn("HarnessHooksService.syncAllHarnesses")(function* () {
+    const settings = Option.isSome(serverSettings)
+      ? yield* serverSettings.value.getSettings.pipe(Effect.orElseSucceed(() => null))
+      : null;
+    const enabled = settings === null || settings.harnessPerformance.fastHooksEnabled;
+    const binaryPath = enabled ? yield* resolveBinaryPath() : null;
+
+    const updated: Array<Harness> = [];
+    const skipped: Array<Harness> = [];
+    const failed: Array<Harness> = [];
+    // One harness's unreadable config must not keep the others from being wired.
+    const apply = Effect.fnUntraced(function* (
+      harness: Harness,
+      present: boolean,
+      filePath: string,
+      change: (existing: JsonObject) => JsonObject,
+    ) {
+      if (!present) {
+        skipped.push(harness);
+        return;
+      }
+      const changed = yield* rewriteJson(harness, filePath, change).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Failed to sync harness hooks", { error }).pipe(Effect.as(null)),
+        ),
+      );
+      if (changed === null) failed.push(harness);
+      else if (changed) updated.push(harness);
+    });
+
+    const claudeSettings = path.join(homeDir, ".claude", "settings.json");
+    const codexDir = path.join(homeDir, ".codex");
+    const codexHooks = path.join(codexDir, "hooks.json");
+    const geminiDir = path.join(homeDir, ".gemini");
+    const geminiHooks = path.join(geminiDir, "config", "hooks.json");
+
+    if (enabled) {
+      // Without a gate to run there is nothing to wire; whatever is configured stays.
+      if (binaryPath === null) {
+        return {
+          enabled,
+          binaryPath,
+          updated,
           skipped: ["claude", "codex", "antigravity"],
+          failed,
+          codexHooksTrusted: 0,
         } satisfies HarnessSyncSummary;
       }
+      yield* apply("claude", yield* existsSafe(claudeSettings), claudeSettings, (existing) =>
+        claudeWithGate(existing, binaryPath, uiRulesRead),
+      );
+      yield* apply("codex", yield* existsSafe(codexDir), codexHooks, (existing) =>
+        codexWithGate(existing, binaryPath),
+      );
+      yield* apply("antigravity", yield* existsSafe(geminiDir), geminiHooks, (existing) =>
+        antigravityWithGate(existing, binaryPath),
+      );
+      const codexWired = (yield* existsSafe(codexHooks)) && !failed.includes("codex");
+      const codexHooksTrusted =
+        codexWired && options?.trustCodexHooks !== undefined
+          ? yield* options.trustCodexHooks({ gateCommand: binaryPath, cwd: homeDir })
+          : 0;
+      return {
+        enabled,
+        binaryPath,
+        updated,
+        skipped,
+        failed,
+        codexHooksTrusted,
+      } satisfies HarnessSyncSummary;
+    }
 
-      const updated: Array<"claude" | "codex" | "antigravity"> = [];
-      const skipped: Array<"claude" | "codex" | "antigravity"> = [];
+    const legacy = yield* legacyScriptsOnDisk();
+    yield* apply("claude", yield* existsSafe(claudeSettings), claudeSettings, (existing) =>
+      claudeWithoutGate(existing, legacy, uiRulesRead),
+    );
+    yield* apply("codex", yield* existsSafe(codexHooks), codexHooks, codexWithoutGate);
+    yield* apply(
+      "antigravity",
+      yield* existsSafe(geminiHooks),
+      geminiHooks,
+      antigravityWithoutGate,
+    );
+    return {
+      enabled,
+      binaryPath,
+      updated,
+      skipped,
+      failed,
+      codexHooksTrusted: 0,
+    } satisfies HarnessSyncSummary;
+  });
 
-      // Claude Code: sync only if ~/.claude/settings.json exists
-      const claudeSettingsPath = path.join(homeDir, ".claude", "settings.json");
-      if (yield* existsSafe(claudeSettingsPath)) {
-        const existing = yield* readJsonObject(claudeSettingsPath).pipe(
-          Effect.mapError(
-            (cause) =>
-              new HarnessHooksSyncError({ harness: "claude", path: claudeSettingsPath, cause }),
+  return HarnessHooksService.of({
+    resolveBinaryPath: resolveBinaryPath(),
+    syncAllHarnesses: syncAllHarnesses(),
+  });
+});
+
+/**
+ * Only the installed server manages the user's harness configs. A development or test server runs
+ * on other state, and must not rewire the hooks the user's own agents run under.
+ */
+export const servesLiveInstall = Effect.fn("HarnessHooksService.servesLiveInstall")(function* () {
+  const config = yield* ServerConfig.ServerConfig;
+  const path = yield* Path.Path;
+  const home = yield* HostProcess.HomeDirectory;
+  return path.resolve(config.stateDir) === path.join(home, ".t3", "userdata");
+});
+
+export const layer = Layer.effect(
+  HarnessHooksService,
+  Effect.gen(function* () {
+    const context =
+      yield* Effect.context<Effect.Services<ReturnType<typeof trustCodexGateHooks>>>();
+    return yield* makeWithOptions({
+      trustCodexHooks: (input) =>
+        trustCodexGateHooks(input).pipe(
+          Effect.provide(context),
+          Effect.catch((error) =>
+            Effect.logWarning("Failed to mark the gate hooks as reviewed in Codex", {
+              error,
+            }).pipe(Effect.as(0)),
           ),
-        );
-        const merged = mergeClaudeHooksSettings(existing, bin, homeDir);
-        const changed = yield* writeIfChanged("claude", claudeSettingsPath, merged);
-        if (changed) updated.push("claude");
-      } else {
-        skipped.push("claude");
-      }
-
-      // Codex CLI: sync only if ~/.codex exists
-      const codexDir = path.join(homeDir, ".codex");
-      if (yield* existsSafe(codexDir)) {
-        const codexHooksPath = path.join(codexDir, "hooks.json");
-        const existing = yield* readJsonObject(codexHooksPath).pipe(
-          Effect.mapError(
-            (cause) => new HarnessHooksSyncError({ harness: "codex", path: codexHooksPath, cause }),
-          ),
-        );
-        const merged = mergeCodexHooksConfig(existing, bin);
-        const changed = yield* writeIfChanged("codex", codexHooksPath, merged);
-        if (changed) updated.push("codex");
-      } else {
-        skipped.push("codex");
-      }
-
-      // Antigravity CLI: sync only if ~/.gemini exists
-      const geminiDir = path.join(homeDir, ".gemini");
-      if (yield* existsSafe(geminiDir)) {
-        const geminiHooksPath = path.join(geminiDir, "config", "hooks.json");
-        const existing = yield* readJsonObject(geminiHooksPath).pipe(
-          Effect.mapError(
-            (cause) =>
-              new HarnessHooksSyncError({ harness: "antigravity", path: geminiHooksPath, cause }),
-          ),
-        );
-        const merged = mergeAntigravityHooksConfig(existing, bin);
-        const changed = yield* writeIfChanged("antigravity", geminiHooksPath, merged);
-        if (changed) updated.push("antigravity");
-      } else {
-        skipped.push("antigravity");
-      }
-
-      return { binaryPath: bin, updated, skipped } satisfies HarnessSyncSummary;
+        ),
     });
-
-    return HarnessHooksService.of({
-      resolveBinaryPath: resolveBinaryPath(),
-      syncAllHarnesses: syncAllHarnesses(),
-    });
-  },
+  }),
 );
-
-export const layer = Layer.effect(HarnessHooksService, makeWithOptions());

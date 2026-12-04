@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,13 +31,16 @@
 
 #define HARNESS_GATE_VERSION "1.0.0"
 #define PATH_BUF_SZ (PATH_MAX * 2)
-#define MAX_STDIN_BYTES (4 * 1024 * 1024)
+#define MAX_STDIN_BYTES (64 * 1024 * 1024)
+#define MAX_JSON_DEPTH 256
+#define UNREADABLE_INPUT_REASON "Blocked: this call is too large, too deeply nested or names too long a path for the harness gate to check. Split it or use a shorter path."
+#define ANTIGRAVITY_NO_OBJECTION "{\"decision\":\"ask\"}"
+#define MAX_PATH_SEGMENTS 256
 #define MAX_BLOCKS 2
 #define UI_GATE_MAX_AGE_SECS (14LL * 24 * 3600)
 #define SIM_SNAP_MAX_AGE_SECS (3600LL)
 #define DEFAULT_PSI_THRESHOLD 40.0
 #define DEFAULT_PSI_MAX_WAIT_SECS 15
-#define DEFAULT_REPO_OWNER "collissimo"
 
 typedef enum {
   DIALECT_CLAUDE = 0,
@@ -49,6 +53,12 @@ typedef enum {
   EVENT_POST_TOOL_USE,
   EVENT_SESSION_START,
 } HookEvent;
+
+/*
+ * Set when an input is nested too deeply or a path is too long to read in full. The gate cannot
+ * judge such a call, and letting it through would make "too big to check" a way around every gate.
+ */
+static bool g_unreadable_input = false;
 
 typedef enum {
   CLASS_NONE = 0,
@@ -318,11 +328,22 @@ static const char *json_skip_array(const char *p) {
   return NULL;
 }
 
+static const char *json_skip_nested(const char *p) {
+  static int depth = 0;
+  if (depth >= MAX_JSON_DEPTH) {
+    g_unreadable_input = true;
+    return NULL;
+  }
+  depth++;
+  const char *end = (*p == '{') ? json_skip_object(p) : json_skip_array(p);
+  depth--;
+  return end;
+}
+
 static const char *json_skip_value(const char *p) {
   p = json_skip_ws(p);
   if (*p == '"') return json_parse_string(p, NULL);
-  if (*p == '{') return json_skip_object(p);
-  if (*p == '[') return json_skip_array(p);
+  if (*p == '{' || *p == '[') return json_skip_nested(p);
   if (strncmp(p, "true", 4) == 0) return p + 4;
   if (strncmp(p, "false", 5) == 0) return p + 5;
   if (strncmp(p, "null", 4) == 0) return p + 4;
@@ -497,8 +518,8 @@ static void expand_home(const char *raw, char *out, size_t out_sz) {
 
 /* Normalize lexical path (resolves . and ..) without requiring existence. */
 static void normalize_path(const char *in, char *out, size_t out_sz) {
-  const char *segs[256];
-  size_t seglens[256];
+  const char *segs[MAX_PATH_SEGMENTS];
+  size_t seglens[MAX_PATH_SEGMENTS];
   int depth = 0;
   bool abs = (in[0] == '/');
   const char *p = in;
@@ -513,10 +534,12 @@ static void normalize_path(const char *in, char *out, size_t out_sz) {
       if (depth > 0) depth--;
       continue;
     }
-    if (depth < 256) {
+    if (depth < MAX_PATH_SEGMENTS) {
       segs[depth] = start;
       seglens[depth] = len;
       depth++;
+    } else {
+      g_unreadable_input = true;
     }
   }
   size_t pos = 0;
@@ -535,6 +558,7 @@ static void normalize_path(const char *in, char *out, size_t out_sz) {
 /* Resolve raw path against cwd, walking up to nearest existing parent for realpath. */
 static void canonical_path(const char *raw, const char *cwd, char *out, size_t out_sz) {
   char expanded[PATH_BUF_SZ];
+  if (raw && strlen(raw) >= PATH_MAX) g_unreadable_input = true;
   expand_home(raw ? raw : "", expanded, sizeof(expanded));
 
   char combined[PATH_BUF_SZ];
@@ -612,9 +636,13 @@ static void sim_canonical(const char *target, const char *harness, char *out, si
 
 /* ------------------------------------------------------------------ Harness output emitters */
 
+/*
+ * The gate has no objection. In Antigravity "allow" would approve the call and skip the user's
+ * permission prompt, so the gate hands the decision back to Antigravity's own permission flow.
+ */
 static void emit_allow(HarnessDialect dialect) {
   if (dialect == DIALECT_ANTIGRAVITY) {
-    fputs("{\"decision\":\"allow\"}\n", stdout);
+    fputs(ANTIGRAVITY_NO_OBJECTION "\n", stdout);
   }
 }
 
@@ -720,10 +748,10 @@ static PathClass classify_path(const char *target, const char *harness, const ch
   /* Check parent/.claude/settings(.local)?.json or .claude/<dir>/<file> */
   char copy[PATH_MAX];
   snprintf(copy, sizeof(copy), "%s", target);
-  char *segs[128];
+  char *segs[MAX_PATH_SEGMENTS];
   int nsegs = 0;
   char *tok = copy;
-  while (*tok && nsegs < 128) {
+  while (*tok && nsegs < MAX_PATH_SEGMENTS) {
     while (*tok == '/') tok++;
     if (!*tok) break;
     segs[nsegs++] = tok;
@@ -841,7 +869,8 @@ static bool run_ui_gate(
     const char *agent_id,
     const char *file_path,
     const char *cwd,
-    const char *args_json) {
+    const char *args_json,
+    bool patch_has_ui) {
   char rules_path[PATH_BUF_SZ], state_dir[PATH_BUF_SZ], marker[PATH_BUF_SZ], marker_name[512];
   path_join(rules_path, sizeof(rules_path), harness, "notes/ui.md");
   path_join(state_dir, sizeof(state_dir), harness, "state/ui-gate");
@@ -864,7 +893,7 @@ static bool run_ui_gate(
     return false;
   }
 
-  bool is_ui = false;
+  bool is_ui = patch_has_ui;
   if (kind == TOOL_ALWAYS_UI) {
     is_ui = true;
   } else if (kind == TOOL_ARTIFACT && args_json) {
@@ -1219,18 +1248,65 @@ static bool reuses_commit_message(const char *after_git) {
   return false;
 }
 
+/*
+ * Reads `const NAME = "value";` or `const NAME = 2;` from the Node hook this gate took over. That
+ * file documents its switches as the place to change them, so they keep working from there in
+ * every harness that runs the gate.
+ */
+static bool read_script_const(const char *script, const char *name, char *out, size_t out_sz) {
+  StrBuf text;
+  sb_init(&text);
+  if (!read_file_all(script, &text, 256 * 1024)) {
+    sb_free(&text);
+    return false;
+  }
+  char needle[96];
+  snprintf(needle, sizeof(needle), "const %s = ", name);
+  size_t nlen = strlen(needle);
+  bool found = false;
+  const char *line = text.data;
+  while (line && *line && !found) {
+    if (strncmp(line, needle, nlen) == 0) {
+      const char *v = line + nlen;
+      bool quoted = (*v == '"' || *v == '\'');
+      char quote = *v;
+      if (quoted) v++;
+      size_t n = 0;
+      while (v[n] && v[n] != '\n' && v[n] != ';' && (quoted ? v[n] != quote : !isspace((unsigned char)v[n]))) n++;
+      if (n > 0 && n < out_sz && (!quoted || v[n] == quote)) {
+        memcpy(out, v, n);
+        out[n] = '\0';
+        found = true;
+      }
+    }
+    const char *nl = strchr(line, '\n');
+    line = nl ? nl + 1 : NULL;
+  }
+  sb_free(&text);
+  return found;
+}
+
 static bool run_verify_gate(
     HarnessDialect dialect,
     const char *harness,
     const char *session_id,
     const char *command,
     const char *cwd) {
+  char script[PATH_BUF_SZ], script_mode[32], script_owner[128], script_blocks[16];
+  path_join(script, sizeof(script), harness, "hooks/verify-gate.mjs");
+
   const char *mode = getenv("T3_VERIFY_GATE_MODE");
-  if (!mode || !*mode) mode = "observe";
+  if (!mode || !*mode) mode = read_script_const(script, "MODE", script_mode, sizeof(script_mode)) ? script_mode : "observe";
   if (strcmp(mode, "off") == 0) return false;
 
+  /* Without an owner only a repo with no remote counts as the user's own. */
   const char *owner = getenv("T3_VERIFY_GATE_OWNER");
-  if (!owner || !*owner) owner = DEFAULT_REPO_OWNER;
+  if (!owner || !*owner) owner = read_script_const(script, "OWNER", script_owner, sizeof(script_owner)) ? script_owner : "";
+
+  int max_blocks = MAX_BLOCKS;
+  if (read_script_const(script, "MAX_BLOCKS", script_blocks, sizeof(script_blocks)) && atoi(script_blocks) > 0) {
+    max_blocks = atoi(script_blocks);
+  }
 
   char *masked = mask_non_command_text(command);
   if (!masked) return false;
@@ -1332,7 +1408,7 @@ static bool run_verify_gate(
 
   const char *outcome = stamped ? "stamped" :
                         (strcmp(mode, "observe") == 0 ? "would-block" :
-                        (blocks >= MAX_BLOCKS ? "escaped" : "blocked"));
+                        (blocks >= max_blocks ? "escaped" : "blocked"));
 
   /* Append JSONL log entry */
   char state_root[PATH_BUF_SZ];
@@ -1380,21 +1456,56 @@ static bool run_verify_gate(
 
 /* ------------------------------------------------------------------ 3. CPU PSI Build Pressure Gate */
 
+/* A build or test run, named where a command starts. `ls node_modules/vite` or a commit message that says "make" is not one. */
 static bool is_heavy_build_command(const char *cmd) {
   static const char *const HEAVY[] = {
-    "vp ", "vp\t", "pnpm ", "npm ", "yarn ", "bun ",
-    "cargo ", "rustc ", "tsc", "vite", "vitest", "jest",
-    "pytest", "make", "cmake", "ninja", "go test", "go build",
-    "gcc ", "clang ", "gradle", "mvn ", "docker build",
-    NULL,
+    "vp", "vpr", "pnpm", "npm", "npx", "yarn", "bun", "cargo", "rustc", "tsc", "effect-tsgo",
+    "vite", "vitest", "jest", "pytest", "make", "cmake", "ninja", "gcc", "cc", "clang",
+    "gradle", "mvn", NULL,
   };
-  for (size_t i = 0; HEAVY[i]; i++) {
-    const char *hit = strstr(cmd, HEAVY[i]);
-    if (hit && (hit == cmd || !isalnum((unsigned char)hit[-1]))) {
-      return true;
+  static const char *const WRAPPERS[] = { "env", "setsid", "time", "nice", "sudo", "exec", "command", NULL };
+  char *masked = mask_non_command_text(cmd);
+  if (!masked) return false;
+  bool heavy = false;
+  size_t len = strlen(masked);
+  size_t i = 0;
+  while (i < len && !heavy) {
+    while (i < len && (masked[i] == ' ' || masked[i] == '\t' || is_cmd_delim(masked[i]))) i++;
+    for (;;) {
+      size_t ws = i;
+      while (i < len && !isspace((unsigned char)masked[i]) && !is_cmd_delim(masked[i])) i++;
+      size_t wlen = i - ws;
+      if (wlen == 0) break;
+      char word[64];
+      const char *w = masked + ws;
+      const char *slash = NULL;
+      for (size_t k = 0; k < wlen; k++) if (w[k] == '/') slash = w + k;
+      const char *base = slash ? slash + 1 : w;
+      size_t blen = wlen - (size_t)(base - w);
+      if (blen >= sizeof(word)) break;
+      memcpy(word, base, blen);
+      word[blen] = '\0';
+      bool is_assign = !slash && (isalpha((unsigned char)w[0]) || w[0] == '_') && memchr(w, '=', wlen) != NULL;
+      if (is_assign || in_word_list(word, WRAPPERS)) {
+        while (i < len && (masked[i] == ' ' || masked[i] == '\t')) i++;
+        continue;
+      }
+      if (in_word_list(word, HEAVY)) {
+        heavy = true;
+      } else if (strcmp(word, "go") == 0 || strcmp(word, "docker") == 0) {
+        size_t p = i;
+        while (p < len && (masked[p] == ' ' || masked[p] == '\t')) p++;
+        const char *next = masked + p;
+        heavy = strcmp(word, "go") == 0
+          ? (strncmp(next, "test", 4) == 0 || strncmp(next, "build", 5) == 0)
+          : strncmp(next, "build", 5) == 0;
+      }
+      break;
     }
+    while (i < len && !is_cmd_delim(masked[i])) i++;
   }
-  return false;
+  free(masked);
+  return heavy;
 }
 
 static bool read_cpu_psi_avg10(double *avg10_out) {
@@ -1558,42 +1669,11 @@ static void sim_gate_session_reset(const char *state_dir, const char *session_id
 }
 
 /* True if a shell command could possibly touch harness/SIM files or hide writes via scripting. */
-static bool bash_needs_sim_oracle(const char *cmd, const char *cwd, const char *harness, const char *sim_dir) {
-  if (cwd && *cwd) {
-    char c_cwd[PATH_MAX];
-    canonical_path(cwd, "/", c_cwd, sizeof(c_cwd));
-    if (strcmp(c_cwd, harness) == 0 || is_under(c_cwd, harness) ||
-        strcmp(c_cwd, sim_dir) == 0 || is_under(c_cwd, sim_dir) ||
-        strstr(c_cwd, "/.claude") != NULL || strstr(c_cwd, "/.codex") != NULL ||
-        strstr(c_cwd, "/.gemini") != NULL) {
-      return true;
-    }
-  }
-
-  static const char *const KEYWORDS[] = {
-    "AGENTS.md", "CLAUDE.md", "settings.json", "settings.local.json", "hooks.json",
-    "sim.json", "sim.jsonl", "sim.lock", "sim.mjs", "t3-epochs.json",
-    ".claude", ".codex", ".gemini", "sim-gate", "ui-gate", "verify-gate",
-    "/notes/", "/hooks/", "/skills/", "/agents/", "/commands/", "/output-styles/",
-    NULL,
-  };
-  for (size_t i = 0; KEYWORDS[i]; i++) {
-    if (strstr(cmd, KEYWORDS[i]) != NULL) return true;
-  }
-
-  /* Obfuscation / script execution that could modify harness files dynamically */
-  static const char *const DYNAMIC_EVAL[] = {
-    "eval ", "base64", "python3 -c", "python -c", "node -e", "perl -e", "ruby -e",
-    NULL,
-  };
-  for (size_t i = 0; DYNAMIC_EVAL[i]; i++) {
-    if (strstr(cmd, DYNAMIC_EVAL[i]) != NULL) return true;
-  }
-
-  return false;
-}
-
-/* Delegate rare complex Bash harness checks to sim-gate.mjs while preserving dialect output. */
+/*
+ * The Node hook judges every shell command: it works out what a command writes, and it compares
+ * the harness and record files before and after, which is what catches a write it could not see
+ * coming. A cheaper test in front of it lets exactly those writes through.
+ */
 static bool invoke_sim_gate_oracle(
     HarnessDialect dialect,
     HookEvent ev,
@@ -1698,7 +1778,7 @@ static bool extract_apply_patch_first_file(const char *patch, StrBuf *out, bool 
   while (p && *p) {
     const char *nl = strchr(p, '\n');
     size_t llen = nl ? (size_t)(nl - p) : strlen(p);
-    const char *prefixes[] = { "*** Add File: ", "*** Update File: ", "*** Delete File: ", NULL };
+    const char *prefixes[] = { "*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ", NULL };
     for (size_t i = 0; prefixes[i]; i++) {
       size_t plen = strlen(prefixes[i]);
       if (llen > plen && strncmp(p, prefixes[i], plen) == 0) {
@@ -1737,21 +1817,72 @@ static bool extract_apply_patch_first_file(const char *patch, StrBuf *out, bool 
 
 /* ------------------------------------------------------------------ Main dispatch */
 
+/* The Node hook logs each decision about a harness or record file, and the SIM audit counts them. */
+static void sim_gate_log(const char *harness, const char *tool, const char *outcome, const char *session_id, const char *file) {
+  char log_path[PATH_BUF_SZ];
+  const char *env_log = getenv("SIM_GATE_LOG");
+  if (env_log && *env_log) {
+    snprintf(log_path, sizeof(log_path), "%s", env_log);
+  } else {
+    char state_root[PATH_BUF_SZ];
+    path_join(state_root, sizeof(state_root), harness, "state");
+    mkdir_p(state_root);
+    path_join(log_path, sizeof(log_path), state_root, "sim-gate.log");
+  }
+
+  struct timespec now;
+  clock_gettime(CLOCK_REALTIME, &now);
+  struct tm gmt;
+  gmtime_r(&now.tv_sec, &gmt);
+  char seconds[32], ts[48];
+  strftime(seconds, sizeof(seconds), "%Y-%m-%dT%H:%M:%S", &gmt);
+  snprintf(ts, sizeof(ts), "%s.%03ldZ", seconds, now.tv_nsec / 1000000L);
+
+  StrBuf line;
+  sb_init(&line);
+  sb_append(&line, "{\"time\":"); sb_append_json_escaped(&line, ts);
+  sb_append(&line, ",\"event\":\"PreToolUse\",\"tool\":"); sb_append_json_escaped(&line, tool ? tool : "");
+  sb_append(&line, ",\"outcome\":"); sb_append_json_escaped(&line, outcome);
+  sb_append(&line, ",\"session\":"); sb_append_json_escaped(&line, (session_id && *session_id) ? session_id : "none");
+  sb_append(&line, ",\"file\":"); sb_append_json_escaped(&line, file ? file : "");
+  sb_append(&line, "}\n");
+  FILE *lfp = fopen(log_path, "ab");
+  if (lfp) {
+    fwrite(line.data, 1, line.len, lfp);
+    fclose(lfp);
+  }
+  sb_free(&line);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-v") == 0)) {
     printf("t3-harness-gate %s\n", HARNESS_GATE_VERSION);
     return 0;
   }
 
+  /* Writing to a Node hook that already exited must fail the write, not kill the gate. */
+  signal(SIGPIPE, SIG_IGN);
+
   StrBuf raw;
   sb_init(&raw);
   char buf[8192];
   size_t n;
   while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) {
-    if (raw.len + n > MAX_STDIN_BYTES) { sb_free(&raw); return 0; }
-    if (!sb_append_n(&raw, buf, n)) { sb_free(&raw); return 0; }
+    if (raw.len + n > MAX_STDIN_BYTES || !sb_append_n(&raw, buf, n)) {
+      g_unreadable_input = true;
+      break;
+    }
   }
   if (!raw.data || raw.len == 0) { sb_free(&raw); return 0; }
+  if (g_unreadable_input) {
+    /* The input was cut off, so only its start can say which harness and event this is. */
+    bool after_the_call = strstr(raw.data, "PostToolUse") != NULL || strstr(raw.data, "SessionStart") != NULL;
+    if (!after_the_call) {
+      emit_deny(strstr(raw.data, "\"hookEventName\"") != NULL ? DIALECT_ANTIGRAVITY : DIALECT_CLAUDE, UNREADABLE_INPUT_REASON);
+    }
+    sb_free(&raw);
+    return 0;
+  }
 
   /* Detect dialect */
   HarnessDialect dialect = DIALECT_CLAUDE;
@@ -1817,6 +1948,11 @@ int main(int argc, char **argv) {
     path_join(sim_state, sizeof(sim_state), harness, "state/sim-gate");
   }
 
+  if (g_unreadable_input && ev == EVENT_UNKNOWN) {
+    emit_deny(dialect, UNREADABLE_INPUT_REASON);
+    goto cleanup;
+  }
+
   if (ev == EVENT_SESSION_START) {
     ui_gate_session_reset(harness, session_id.data);
     sim_gate_session_reset(sim_state, session_id.data);
@@ -1829,6 +1965,10 @@ int main(int argc, char **argv) {
   StrBuf file_path, command;
   sb_init(&file_path);
   sb_init(&command);
+  /* A patch is gated by its most sensitive path; a UI file elsewhere in it still needs the UI rules. */
+  bool patch_has_ui = false;
+  char shell_cwd_buf[PATH_MAX];
+  const char *shell_cwd = cwd.data;
   if (args_json && *args_json == '{') {
     if (kind == TOOL_SHELL) {
       if (!json_get_string(args_json, "command", &command)) {
@@ -1836,6 +1976,15 @@ int main(int argc, char **argv) {
           json_get_string(args_json, "cmd", &command);
         }
       }
+      /* Antigravity's `Cwd` and Codex's `workdir` say where the command runs; a relative path in it starts there. */
+      StrBuf tool_cwd;
+      sb_init(&tool_cwd);
+      if ((json_get_string(args_json, "Cwd", &tool_cwd) || json_get_string(args_json, "workdir", &tool_cwd)) &&
+          tool_cwd.data && *tool_cwd.data) {
+        canonical_path(tool_cwd.data, cwd.data, shell_cwd_buf, sizeof(shell_cwd_buf));
+        shell_cwd = shell_cwd_buf;
+      }
+      sb_free(&tool_cwd);
     } else if (kind == TOOL_FILE_EDIT || kind == TOOL_FILE_READ) {
       if (!json_get_string(args_json, "file_path", &file_path)) {
         if (!json_get_string(args_json, "Path", &file_path)) {
@@ -1849,10 +1998,11 @@ int main(int argc, char **argv) {
       if ((!file_path.data || !*file_path.data) && tool_name.data && strcmp(tool_name.data, "apply_patch") == 0) {
         StrBuf patch;
         sb_init(&patch);
-        if (json_get_string(args_json, "patch", &patch) || json_get_string(args_json, "input", &patch)) {
-          bool any_ui = false;
+        /* Codex hands the patch to a hook as `command`; `patch` and `input` are the tool's own names. */
+        if (json_get_string(args_json, "command", &patch) || json_get_string(args_json, "patch", &patch) ||
+            json_get_string(args_json, "input", &patch)) {
           PathClass worst_cls = CLASS_NONE;
-          extract_apply_patch_first_file(patch.data, &file_path, &any_ui, &worst_cls, cwd.data, harness, sim_dir);
+          extract_apply_patch_first_file(patch.data, &file_path, &patch_has_ui, &worst_cls, cwd.data, harness, sim_dir);
         }
         sb_free(&patch);
       }
@@ -1882,7 +2032,7 @@ int main(int argc, char **argv) {
       path_join(snap_path, sizeof(snap_path), sim_state, snap_name);
       struct stat st;
       if (stat(snap_path, &st) == 0) {
-        invoke_sim_gate_oracle(dialect, ev, session_id.data, tool_use_id.data, command.data, cwd.data, harness);
+        invoke_sim_gate_oracle(dialect, ev, session_id.data, tool_use_id.data, command.data, shell_cwd, harness);
         if (dialect == DIALECT_ANTIGRAVITY) fputs("{}\n", stdout);
         goto cleanup_args;
       }
@@ -1893,7 +2043,7 @@ int main(int argc, char **argv) {
 
   if (ev == EVENT_PRE_TOOL_USE) {
     /* 1. UI gate (file edits, html_preview/render, Artifact, Read ui.md) */
-    if (run_ui_gate(dialect, kind, harness, session_id.data, agent_id.data, file_path.data, cwd.data, args_json)) {
+    if (run_ui_gate(dialect, kind, harness, session_id.data, agent_id.data, file_path.data, cwd.data, args_json, patch_has_ui)) {
       goto cleanup_args;
     }
 
@@ -1910,11 +2060,14 @@ int main(int argc, char **argv) {
         sb_append(&reason, ") by hand (see ~/.claude/notes/learning.md). Use `sim_write` / `sim.mjs` instead.");
         emit_deny(dialect, reason.data);
         sb_free(&reason);
+        sim_gate_log(harness, tool_name.data, "denied-record", session_id.data, file_path.data);
         goto cleanup_args;
       }
       if (cls == CLASS_HARNESS) {
         double reset_at = sim_read_reset_at(sim_state, session_id.data);
-        if (!has_consulted_sim(sim_dir, session_id.data, reset_at, target, harness)) {
+        bool consulted = has_consulted_sim(sim_dir, session_id.data, reset_at, target, harness);
+        sim_gate_log(harness, tool_name.data, consulted ? "allowed" : "denied", session_id.data, file_path.data);
+        if (!consulted) {
           char disp[PATH_MAX];
           sim_canonical(target, harness, disp, sizeof(disp));
           StrBuf reason;
@@ -1935,17 +2088,19 @@ int main(int argc, char **argv) {
 
     /* 3. Shell gates: verify-gate (pure C), sim-gate (fast-path + oracle), CPU PSI pressure gate */
     if (kind == TOOL_SHELL && command.data && *command.data) {
-      if (run_verify_gate(dialect, harness, session_id.data, command.data, cwd.data)) {
+      if (run_verify_gate(dialect, harness, session_id.data, command.data, shell_cwd)) {
         goto cleanup_args;
       }
-      if (bash_needs_sim_oracle(command.data, cwd.data, harness, sim_dir)) {
-        if (invoke_sim_gate_oracle(dialect, ev, session_id.data, tool_use_id.data, command.data, cwd.data, harness)) {
-          goto cleanup_args;
-        }
+      if (invoke_sim_gate_oracle(dialect, ev, session_id.data, tool_use_id.data, command.data, shell_cwd, harness)) {
+        goto cleanup_args;
       }
       maybe_wait_for_cpu_psi(command.data);
     }
 
+    if (g_unreadable_input) {
+      emit_deny(dialect, UNREADABLE_INPUT_REASON);
+      goto cleanup_args;
+    }
     emit_allow(dialect);
   }
 
