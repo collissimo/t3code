@@ -100,4 +100,26 @@ describe("DatabaseBackup", () => {
         }
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "writes nothing when the disk has no room for the snapshot and its compressed copy",
+    () =>
+      Effect.gen(function* () {
+        tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-db-backup-test-"));
+        const dbPath = NodePath.join(tmpDir, "statev2.sqlite");
+        const backupsDir = NodePath.join(tmpDir, "backups");
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL);");
+        db.close();
+        const databaseBytes = NodeFS.statSync(dbPath).size;
+
+        const svc = yield* DatabaseBackup.makeForDbPath(dbPath, () =>
+          Effect.succeed(databaseBytes * 2 - 1),
+        );
+        const error = yield* svc.backupNow({ backupsDir }).pipe(Effect.flip);
+
+        expect(error.stage).toBe("space");
+        expect(NodeFS.readdirSync(backupsDir)).toEqual([]);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

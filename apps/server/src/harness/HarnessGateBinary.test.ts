@@ -112,14 +112,16 @@ describe("t3-harness-gate C binary", () => {
       },
       cwd: "/tmp",
     });
-    expect(agyRead).toEqual({ decision: "allow" });
+    // "allow" would approve the call and skip Antigravity's own permission prompt; no answer at
+    // all denies it. "ask" hands the decision back.
+    expect(agyRead).toEqual({ decision: "ask" });
     const agyWrite = runGate({
       hookEventName: "PreToolUse",
       conversationId: "conv-agy-1",
       toolCall: { id: "t2", name: "write_file", args: { Path: "/tmp/Button.tsx" } },
       cwd: "/tmp",
     });
-    expect(agyWrite).toEqual({ decision: "allow" });
+    expect(agyWrite).toEqual({ decision: "ask" });
 
     // Codex apply_patch touching a .tsx file as second file is still caught
     const codexDeny = runGate({
@@ -132,6 +134,32 @@ describe("t3-harness-gate C binary", () => {
       cwd: "/tmp",
     });
     expect(codexDeny?.hookSpecificOutput?.permissionDecision).toBe("deny");
+
+    // Codex gives a hook the patch as `command`. A gate that looks elsewhere lets every patch through.
+    const codexHookPayload = runGate({
+      hook_event_name: "PreToolUse",
+      session_id: "sess-codex-hook",
+      tool_name: "apply_patch",
+      tool_input: {
+        command: "*** Begin Patch\n*** Add File: probe.html\n+<p>x</p>\n*** End Patch",
+      },
+      cwd: "/tmp",
+    });
+    expect(codexHookPayload?.hookSpecificOutput?.permissionDecision).toBe("deny");
+
+    // A file moved into the harness is written there, whatever its old name was.
+    const movedIntoHarness = runGate({
+      hook_event_name: "PreToolUse",
+      session_id: "sess-codex-move",
+      tool_name: "apply_patch",
+      tool_input: {
+        command: `*** Begin Patch\n*** Update File: notes.md\n*** Move to: ${NodePath.join(harnessDir, "AGENTS.md")}\n@@\n*** End Patch`,
+      },
+      cwd: "/tmp",
+    });
+    expect(movedIntoHarness?.hookSpecificOutput?.permissionDecisionReason).toContain(
+      "Harness edit blocked",
+    );
   });
 
   it("blocks SIM record edits always and gates harness edits until SIM is consulted", () => {
@@ -223,6 +251,24 @@ describe("t3-harness-gate C binary", () => {
       { T3_VERIFY_GATE_MODE: "enforce" },
     );
     expect(stamped).toBeNull();
+
+    // The Node hook's file says its MODE constant is the switch; it must still be one.
+    const commit = {
+      hook_event_name: "PreToolUse",
+      session_id: "sess-ver-2",
+      tool_name: "Bash",
+      tool_input: { command: 'git commit -m "feat: stuff"' },
+      cwd: repoDir,
+    };
+    const script = NodePath.join(harnessDir, "hooks", "verify-gate.mjs");
+    NodeFS.mkdirSync(NodePath.dirname(script), { recursive: true });
+    NodeFS.writeFileSync(script, 'const MODE = "enforce";\nconst MAX_BLOCKS = 1;\n');
+    expect(runGate(commit)?.hookSpecificOutput?.permissionDecision).toBe("deny");
+    // After MAX_BLOCKS blocks the next commit passes, so an agent is never stuck.
+    expect(runGate(commit)).toBeNull();
+    NodeFS.writeFileSync(script, 'const MODE = "observe";\n');
+    expect(runGate({ ...commit, session_id: "sess-ver-3" })).toBeNull();
+    NodeFS.rmSync(script);
   });
 
   it("gates heavy build commands when CPU PSI avg10 exceeds threshold", () => {
@@ -272,5 +318,31 @@ describe("t3-harness-gate C binary", () => {
       },
     );
     expect(NodeFS.existsSync(psiLog2)).toBe(false);
+
+    // A build tool counts where a command starts, not as a word in a path or a message.
+    let waitLogs = 0;
+    const waited = (command: string) => {
+      waitLogs += 1;
+      const log = NodePath.join(tmpRoot, `psi-position-${waitLogs}.log`);
+      runGate(
+        {
+          hook_event_name: "PreToolUse",
+          session_id: "sess-psi-2",
+          tool_name: "Bash",
+          tool_input: { command },
+          cwd: "/tmp",
+        },
+        {
+          T3_PSI_PROC_PATH: psiPath,
+          T3_PSI_LOG_PATH: log,
+          T3_PSI_GATE_THRESHOLD: "40",
+          T3_PSI_GATE_MAX_WAIT_SECS: "1",
+        },
+      );
+      return NodeFS.existsSync(log);
+    };
+    expect(waited("ls node_modules/vite")).toBe(false);
+    expect(waited('git log --grep "make it faster"')).toBe(false);
+    expect(waited("cd app && CI=1 ./node_modules/.bin/vp test run")).toBe(true);
   });
 });
