@@ -68,8 +68,12 @@ import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import { userFacingDatabaseErrorMessage } from "./UserFacingErrors.ts";
-import { SimService } from "../sim/SimContracts.ts";
-import { createSimInstructionCache, resolveSimThreadInstructions } from "../sim/SimInstructions.ts";
+import { resolveSimPaths, SimService } from "../sim/SimContracts.ts";
+import {
+  createSimInstructionCache,
+  resolveClaudeMdExcludes,
+  resolveSimThreadInstructions,
+} from "../sim/SimInstructions.ts";
 
 export interface ProviderEventRoutingState {
   readonly ownedThreadIds: ReadonlySet<ThreadId>;
@@ -2313,7 +2317,7 @@ export const layer: Layer.Layer<
           mcpAppModelContext,
           input.run.threadId,
         );
-        const { threadInstructions, slimWorkerInstructions } =
+        const { threadInstructions, slimWorkerInstructions, claudeMdExcludes } =
           yield* serverSettings.getSettings.pipe(
             Effect.flatMap((settings) =>
               Effect.gen(function* () {
@@ -2326,6 +2330,7 @@ export const layer: Layer.Layer<
                         ?.model,
                     })
                   : [];
+                const driver = input.providerThread.driver ?? input.session.driver;
                 const simSections = yield* resolveSimThreadInstructions({
                   cache: simInstructionCache,
                   simService,
@@ -2334,20 +2339,30 @@ export const layer: Layer.Layer<
                   threadId: input.appThread.id,
                   projectId: input.appThread.projectId,
                   providerInstanceId: input.modelSelection.instanceId,
-                  driver: input.providerThread.driver ?? input.session.driver,
+                  driver,
                   model: input.modelSelection.model,
                   workerLane,
                 });
+                const excludes =
+                  simSections.length > 0 &&
+                  (driver === "claudeAgent" || input.modelSelection.instanceId === "claudeAgent")
+                    ? resolveClaudeMdExcludes(resolveSimPaths(settings.sim), settings.sim.ruleFiles)
+                    : [];
                 const combined = [...orchestrator, ...simSections];
                 return {
                   threadInstructions: combined.length === 0 ? undefined : combined,
                   slimWorkerInstructions: workerLane,
+                  claudeMdExcludes: excludes.length === 0 ? undefined : excludes,
                 };
               }),
             ),
             Effect.catch((cause) =>
               Effect.logWarning("Failed to read thread instruction settings.", { cause }).pipe(
-                Effect.as({ threadInstructions: undefined, slimWorkerInstructions: false }),
+                Effect.as({
+                  threadInstructions: undefined,
+                  slimWorkerInstructions: false,
+                  claudeMdExcludes: undefined,
+                }),
               ),
             ),
           );
@@ -2374,6 +2389,7 @@ export const layer: Layer.Layer<
           ...(appContext.length === 0 ? {} : { appContext }),
           ...(threadInstructions === undefined ? {} : { threadInstructions }),
           ...(slimWorkerInstructions ? { slimWorkerInstructions: true } : {}),
+          ...(claudeMdExcludes === undefined ? {} : { claudeMdExcludes }),
         };
         // Check after the context read: ingestion can settle the run while
         // it awaits. A failed ownership read fails the start below.

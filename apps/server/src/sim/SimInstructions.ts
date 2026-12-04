@@ -24,13 +24,15 @@ export const SIM_SECTION_MAX_UTF8_BYTES = 3_800;
 export const SIM_MAX_INJECTED_SECTIONS = 8;
 const SIM_INSTRUCTION_CACHE_MAX_ENTRIES = 512;
 
-// Claude Code loads ~/.claude/AGENTS.md itself; injecting it again would double every rule.
-const CLAUDE_DRIVER = "claudeAgent";
 // Content-equality fallback (copied rather than linked rule files) is capped so large files only match by realpath.
 const MAX_NATIVE_COMPARE_BYTES = 128 * 1024;
 const TRUNCATION_POINTER = "… (use sim_read for full details)";
 // Shorter anchors match too many unrelated lines to drop a rule on.
 const MIN_ANCHOR_LENGTH = 8;
+const AGENTS_MD_IMPORT = /^@(?:~\/\.claude\/|\.\/)?AGENTS\.md$/;
+const WORKER_HARD_LIMIT_HEADING = /\b(?:privacy|hard\s+limits?|security|safety)\b/i;
+const WORKER_HARD_LIMIT_RULE =
+  /\bhard\s+limit\b|\bsynthetic\b[\s\S]{0,80}\b(?:input|clicks?|mouse|keyboard)\b/i;
 
 export interface SimInjectionTarget {
   readonly settings: SimSettingsConfig;
@@ -45,14 +47,13 @@ export interface SimThreadInstructionsInput extends SimInjectionTarget {
   readonly model: string;
   readonly projectName?: string | undefined;
   readonly simState?: SimState | null | undefined;
-  /** Worker lanes skip the SIM tool/advisor guide to keep delegated prompts lean and startup fast. */
+  /** Worker lanes keep only hard-limit rules and omit the SIM tool guide to keep delegated prompts lean. */
   readonly workerLane?: boolean | undefined;
 }
 
-function resolveSimInjectionEnabled(input: SimInjectionTarget): boolean {
+export function resolveSimInjectionEnabled(input: SimInjectionTarget): boolean {
   const { settings } = input;
   if (!settings.enabled || !settings.injectRules) return false;
-  if (input.driver === CLAUDE_DRIVER || input.providerInstanceId === CLAUDE_DRIVER) return false;
   return (
     settings.providerOverrides[input.providerInstanceId] ??
     settings.providerOverrides[input.driver] ??
@@ -301,6 +302,17 @@ function ruleVerdict(
   return { keep: false, withheld: { anchor: removed.anchor, reason: "removed" } };
 }
 
+function pruneEmptyHeadings(blocks: ReadonlyArray<Block>): Array<Block> {
+  return blocks.filter((block, index) => {
+    if (block.kind !== "heading") return true;
+    for (const next of blocks.slice(index + 1)) {
+      if (next.kind === "rule") return true;
+      if (next.level <= block.level) return false;
+    }
+    return false;
+  });
+}
+
 function filterBlocks(
   blocks: ReadonlyArray<Block>,
   refs: ReadonlyArray<AttemptRef>,
@@ -325,15 +337,63 @@ function filterBlocks(
     if (verdict.withheld !== undefined) withheld.push(verdict.withheld);
     if (block.bullet) droppedIndent = block.indent;
   }
-  const visible = kept.filter((block, index) => {
-    if (block.kind !== "heading") return true;
-    for (const next of kept.slice(index + 1)) {
-      if (next.kind === "rule") return true;
-      if (next.level <= block.level) return false;
+  return { blocks: pruneEmptyHeadings(kept), withheld };
+}
+
+/**
+ * Delegated worker lanes keep hard-limit, privacy, and OS-input safety rules together with their
+ * ancestor bullet headers so scoped limits keep their context. Files without hard-limit markers
+ * stay intact so short plain rule files are never dropped.
+ */
+function filterWorkerLaneBlocks(blocks: ReadonlyArray<Block>): Array<Block> {
+  if (!blocks.some((block) => block.kind === "rule")) return [...blocks];
+  const keptIndices = new Set<number>();
+  const headingStack: Array<HeadingBlock> = [];
+  const bulletStack: Array<{
+    readonly index: number;
+    readonly indent: number;
+    readonly matched: boolean;
+  }> = [];
+
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index]!;
+    if (block.kind === "heading") {
+      while (headingStack.length > 0 && headingStack.at(-1)!.level >= block.level) {
+        headingStack.pop();
+      }
+      headingStack.push(block);
+      bulletStack.length = 0;
+      keptIndices.add(index);
+      continue;
     }
-    return false;
-  });
-  return { blocks: visible, withheld };
+
+    const inHardHeading = headingStack.some((heading) =>
+      WORKER_HARD_LIMIT_HEADING.test(heading.text),
+    );
+    if (block.bullet) {
+      while (bulletStack.length > 0 && bulletStack.at(-1)!.indent >= block.indent) {
+        bulletStack.pop();
+      }
+    } else {
+      bulletStack.length = 0;
+    }
+    const ancestorMatched = bulletStack.some((entry) => entry.matched);
+    const selfMatched = WORKER_HARD_LIMIT_RULE.test(block.lines.join("\n"));
+    if (inHardHeading || ancestorMatched || selfMatched) {
+      for (const ancestor of bulletStack) keptIndices.add(ancestor.index);
+      keptIndices.add(index);
+    }
+    if (block.bullet) {
+      bulletStack.push({
+        index,
+        indent: block.indent,
+        matched: selfMatched || ancestorMatched,
+      });
+    }
+  }
+
+  const pruned = pruneEmptyHeadings(blocks.filter((_, index) => keptIndices.has(index)));
+  return pruned.some((block) => block.kind === "rule") ? pruned : [...blocks];
 }
 
 // ── Packing into Codex-sized sections ────────────────────────────────
@@ -344,7 +404,7 @@ interface RuleFile {
 }
 
 const RULES_INTRO =
-  "These are the user's own harness rules. T3 Code injects them because this harness does not load them itself; follow them like your own instructions.";
+  "These are the user's own harness rules, filtered by T3 Code for this thread; follow them like your own instructions.";
 
 function packRuleSections(
   files: ReadonlyArray<RuleFile>,
@@ -498,19 +558,47 @@ function readRuleFile(path: string): string | undefined {
   }
 }
 
-/** Global rule files the provider CLI loads by itself (T3 links ~/.gemini/AGENTS.md into agy's GEMINI_HOME). */
+/**
+ * Global rule files the provider CLI loads natively outside T3's control. Claude Code receives
+ * `claudeMdExcludes` and Antigravity's isolated T3 profile omits user rule symlinks while SIM
+ * injection is enabled, so both flow through SIM's filtered pipeline instead.
+ */
 function nativeRuleFilePaths(driver: string, paths: SimResolvedPaths): ReadonlyArray<string> {
   switch (driver) {
-    case "antigravity":
-      return [
-        NodePath.join(paths.homeDir, ".gemini", "AGENTS.md"),
-        NodePath.join(paths.homeDir, ".gemini", "GEMINI.md"),
-      ];
     case "codex":
       return [NodePath.join(paths.homeDir, ".codex", "AGENTS.md")];
     default:
       return [];
   }
+}
+
+/**
+ * Paths to pass in Claude Code's `claudeMdExcludes` setting so T3's SIM-filtered rules are not
+ * double-loaded natively. Excludes `CLAUDE.md` only when it links to or imports `AGENTS.md`.
+ */
+export function resolveClaudeMdExcludes(
+  paths: SimResolvedPaths,
+  ruleFiles: ReadonlyArray<string> = [],
+): Array<string> {
+  const alwaysLoaded = resolveAlwaysLoadedRuleFiles(paths, ruleFiles);
+  if (alwaysLoaded.length === 0) return [];
+  const excludes = new Set<string>();
+  for (const filePath of alwaysLoaded) {
+    excludes.add(filePath);
+    excludes.add(safeRealpath(filePath));
+  }
+  const claudeMdPath = NodePath.join(paths.harnessDir, "CLAUDE.md");
+  const agentsMdPath = NodePath.join(paths.harnessDir, "AGENTS.md");
+  if (isFile(claudeMdPath)) {
+    const claudeReal = safeRealpath(claudeMdPath);
+    const agentsReal = isFile(agentsMdPath) ? safeRealpath(agentsMdPath) : undefined;
+    const text = readRuleFile(claudeMdPath)?.trim() ?? "";
+    if ((agentsReal !== undefined && claudeReal === agentsReal) || AGENTS_MD_IMPORT.test(text)) {
+      excludes.add(claudeMdPath);
+      excludes.add(claudeReal);
+    }
+  }
+  return [...excludes];
 }
 
 function collectNativeRuleFiles(driver: string, paths: SimResolvedPaths) {
@@ -549,7 +637,9 @@ export function buildSimThreadInstructions(
     const isNative =
       native.realPaths.has(safeRealpath(path)) ||
       (utf8Bytes(text) <= MAX_NATIVE_COMPARE_BYTES && native.contents.has(text));
-    if (!isNative && filtered.blocks.length > 0) files.push({ label, blocks: filtered.blocks });
+    const finalBlocks =
+      input.workerLane === true ? filterWorkerLaneBlocks(filtered.blocks) : filtered.blocks;
+    if (!isNative && finalBlocks.length > 0) files.push({ label, blocks: finalBlocks });
   }
   const { sections, omitted } = packRuleSections(files, SIM_MAX_INJECTED_SECTIONS - 1);
   if (input.workerLane === true) {

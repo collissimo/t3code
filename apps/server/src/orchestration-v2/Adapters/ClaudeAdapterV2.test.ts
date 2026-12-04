@@ -448,6 +448,33 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     assert.isBelow(worker.length, systemAppend(false).length);
   });
 
+  it("merges SIM claudeMdExcludes into SDK settings without dropping user excludes or env", () => {
+    const options = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-sim-excludes",
+      resume: false,
+      cwd: "/workspace",
+      sdkSettings: {
+        claudeMdExcludes: ["/existing/CLAUDE.md", "/user/.claude/AGENTS.md"],
+        env: { CUSTOM_FLAG: "1" },
+      },
+      claudeMdExcludes: ["/user/.claude/AGENTS.md", "/user/.claude/CLAUDE.md"],
+      toolSearchOverride: "true",
+    });
+    assert.isObject(options.settings);
+    if (typeof options.settings === "object" && options.settings !== null) {
+      assert.deepEqual(options.settings.claudeMdExcludes, [
+        "/existing/CLAUDE.md",
+        "/user/.claude/AGENTS.md",
+        "/user/.claude/CLAUDE.md",
+      ]);
+      assert.deepEqual(options.settings.env, {
+        CUSTOM_FLAG: "1",
+        ENABLE_TOOL_SEARCH: "true",
+      });
+    }
+  });
+
   it("passes the thread's other folders and every --add-dir and --plugin-dir launch directory to Claude", () => {
     const options = ClaudeAdapterV2.makeClaudeQueryOptions({
       modelSelection: CLAUDE_TEST_MODEL_SELECTION,

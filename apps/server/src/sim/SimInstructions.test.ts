@@ -23,6 +23,7 @@ import {
   SIM_SECTION_MAX_UTF8_BYTES,
   buildSimThreadInstructions,
   createSimInstructionCache,
+  resolveClaudeMdExcludes,
   resolveSimThreadInstructions,
   type SimThreadInstructionsInput,
 } from "./SimInstructions.ts";
@@ -148,7 +149,7 @@ const RULES = `# Agent rules
 `;
 
 describe("buildSimThreadInstructions", () => {
-  it("deduplicates natively loaded rule files for antigravity and codex via symlink or exact content up to 128 KB", () => {
+  it("deduplicates natively loaded rule files for codex while injecting filtered rules into antigravity", () => {
     using fixture = makeFixture({
       "AGENTS.md": RULES,
       "notes/extra.md": "- Extra rule for non-native file.\n",
@@ -168,6 +169,8 @@ describe("buildSimThreadInstructions", () => {
       }),
     ]);
 
+    // T3's isolated Antigravity profile omits user rule links while SIM injection is on,
+    // so Antigravity receives filtered AGENTS.md directly with misfired rules actually omitted.
     const antigravity = buildSimThreadInstructions(
       fixture.input({
         providerInstanceId: "antigravity",
@@ -178,13 +181,11 @@ describe("buildSimThreadInstructions", () => {
       }),
     );
     assert.lengthOf(antigravity, 2);
+    assert.include(antigravity[0], "# Harness rules from `~/.claude/AGENTS.md`");
     assert.include(antigravity[0], "# Harness rules from `~/.claude/notes/extra.md`");
-    assert.notInclude(antigravity.join("\n"), "~/.claude/AGENTS.md");
-    assert.include(
-      antigravity[1],
-      '"Run the focused tests before every push" (misfired)',
-      "withheld warnings are still collected from natively loaded files",
-    );
+    assert.notInclude(antigravity[0], "Run the focused tests before every push");
+    assert.include(antigravity[0], "Prefer table-driven cases when extending a test file.");
+    assert.include(antigravity[1], '"Run the focused tests before every push" (misfired)');
 
     // Codex without ~/.codex/AGENTS.md still receives ~/.claude/AGENTS.md.
     const codexWithoutNative = buildSimThreadInstructions(
@@ -212,30 +213,121 @@ describe("buildSimThreadInstructions", () => {
     assert.isAbove(Buffer.byteLength(largeRules, "utf8"), 128 * 1024);
     NodeFS.writeFileSync(NodePath.join(fixture.harnessDir, "AGENTS.md"), largeRules);
     NodeFS.writeFileSync(codexAgents, largeRules);
-    const largeAntigravity = buildSimThreadInstructions(
-      fixture.input({ providerInstanceId: "antigravity", driver: "antigravity" }),
-    );
-    assert.lengthOf(largeAntigravity, 1, "symlinked >128 KB file deduplicates by realpath");
     const largeCodex = buildSimThreadInstructions(
       fixture.input({ providerInstanceId: "codex", driver: "codex" }),
     );
     assert.isAbove(largeCodex.length, 1, "unlinked >128 KB copy is not deduplicated by content");
+    NodeFS.rmSync(codexAgents);
+    NodeFS.symlinkSync(NodePath.join(fixture.harnessDir, "AGENTS.md"), codexAgents);
+    const largeCodexLinked = buildSimThreadInstructions(
+      fixture.input({ providerInstanceId: "codex", driver: "codex" }),
+    );
+    assert.lengthOf(largeCodexLinked, 1, "symlinked >128 KB file deduplicates by realpath");
   });
 
-  it("never injects rule files into Claude Code, which loads them itself", () => {
-    using fixture = makeFixture({ "AGENTS.md": RULES, "sim/sim.jsonl": "" });
-    for (const target of [
-      { providerInstanceId: "claudeAgent", driver: "claudeAgent" },
-      { providerInstanceId: "claudeAgent", driver: "custom" },
-      { providerInstanceId: "work-claude", driver: "claudeAgent" },
-    ]) {
-      assert.deepEqual(
-        buildSimThreadInstructions(
-          fixture.input({ ...target, sim: { providerOverrides: { claudeAgent: true } } }),
-        ),
-        [],
-      );
-    }
+  it("injects filtered rules into Claude Code and resolves claudeMdExcludes safely", () => {
+    using fixture = makeFixture({
+      "AGENTS.md": RULES,
+      "CLAUDE.md": "@AGENTS.md\n",
+      "sim/sim.jsonl": "",
+    });
+    const state = simState([
+      attempt("A1", "Use the staging database for integration checks", {
+        observations: [observation("misfired", "claude-opus-5-5", "claudeAgent")],
+      }),
+    ]);
+
+    const claude = buildSimThreadInstructions(
+      fixture.input({
+        providerInstanceId: "claudeAgent",
+        driver: "claudeAgent",
+        model: "claude-opus-5-5",
+        simState: state,
+      }),
+    );
+    assert.lengthOf(claude, 2);
+    assert.include(claude[0], "# Harness rules from `~/.claude/AGENTS.md`");
+    assert.notInclude(claude[0], "Use the staging database for integration checks");
+    assert.include(claude[1], '"Use the staging database for integration checks" (misfired)');
+
+    // Provider override still turns injection off cleanly for Claude Code.
+    assert.deepEqual(
+      buildSimThreadInstructions(
+        fixture.input({
+          providerInstanceId: "claudeAgent",
+          driver: "claudeAgent",
+          sim: { providerOverrides: { claudeAgent: false } },
+        }),
+      ),
+      [],
+    );
+
+    // CLAUDE.md importing @AGENTS.md is excluded alongside AGENTS.md; standalone CLAUDE.md is kept.
+    const excludes = resolveClaudeMdExcludes(fixture.paths);
+    assert.include(excludes, NodePath.join(fixture.harnessDir, "AGENTS.md"));
+    assert.include(excludes, NodePath.join(fixture.harnessDir, "CLAUDE.md"));
+
+    NodeFS.writeFileSync(
+      NodePath.join(fixture.harnessDir, "CLAUDE.md"),
+      "# Independent Claude notes\nKeep these.\n",
+    );
+    const standaloneExcludes = resolveClaudeMdExcludes(fixture.paths);
+    assert.include(standaloneExcludes, NodePath.join(fixture.harnessDir, "AGENTS.md"));
+    assert.notInclude(standaloneExcludes, NodePath.join(fixture.harnessDir, "CLAUDE.md"));
+  });
+
+  it("narrows worker-lane rules to hard limits, privacy, and synthetic-input safety with parent context", () => {
+    const layeredRules = `# Agent rules
+
+## Working style
+- Keep replies concise and scannable.
+- Prefer plain language over jargon.
+
+## Git and PRs
+- Git:
+  - Whose repo: treat unknown repos as public. (Hard limit)
+  - In my repos:
+    - Commit whenever a unit of work is done.
+  - In other repos:
+    - Commit locally and ask before pushing. (Hard limit)
+  - In every repo:
+    - Run tests locally before pushing.
+    - Never force-push a shared branch. (Hard limit)
+
+## Privacy
+- Privacy (Hard limit):
+  - Never leak personal details outside this conversation.
+  - Use neutral placeholders in public repos.
+
+## Scars
+- Synthetic input: never send OS-level synthetic mouse or keyboard input on a machine in use.
+- Walls of text: keep prose scannable.
+`;
+    using fixture = makeFixture({ "AGENTS.md": layeredRules });
+    const top = buildSimThreadInstructions(
+      fixture.input({ providerInstanceId: "claudeAgent", driver: "claudeAgent" }),
+    );
+    const worker = buildSimThreadInstructions(
+      fixture.input({
+        providerInstanceId: "claudeAgent",
+        driver: "claudeAgent",
+        workerLane: true,
+      }),
+    );
+    const workerText = worker.join("\n");
+    assert.include(workerText, "## Git and PRs");
+    assert.include(workerText, "- Git:");
+    assert.include(workerText, "In other repos:");
+    assert.include(workerText, "Commit locally and ask before pushing. (Hard limit)");
+    assert.include(workerText, "Never force-push a shared branch. (Hard limit)");
+    assert.include(workerText, "## Privacy");
+    assert.include(workerText, "Never leak personal details outside this conversation.");
+    assert.include(workerText, "Synthetic input:");
+    assert.notInclude(workerText, "Keep replies concise and scannable.");
+    assert.notInclude(workerText, "Commit whenever a unit of work is done.");
+    assert.notInclude(workerText, "Walls of text:");
+    assert.notInclude(workerText, GUIDE_HEADING);
+    assert.isBelow(workerText.length, top.join("\n").length);
   });
 
   it("injects the rules and the SIM guide into other harnesses", () => {
@@ -507,7 +599,7 @@ describe("createSimInstructionCache", () => {
   });
 
   it.effect(
-    "resolveSimThreadInstructions skips getStateSnapshot on Claude turns and on cached Codex turns",
+    "resolveSimThreadInstructions skips getStateSnapshot when disabled and on cached turns across harnesses",
     () =>
       Effect.gen(function* () {
         using fixture = makeFixture({ "AGENTS.md": RULES });
@@ -531,44 +623,45 @@ describe("createSimInstructionCache", () => {
           projectId: ProjectId.make("project-1"),
         };
 
-        // Claude turn never touches SIM state at all.
-        const claude = yield* resolveSimThreadInstructions({
+        // Disabled provider override skips SIM state completely.
+        const disabled = yield* resolveSimThreadInstructions({
+          ...base,
+          settings: { ...DEFAULT_SIM, providerOverrides: { claudeAgent: false } },
+          providerInstanceId: "claudeAgent",
+          driver: "claudeAgent",
+          model: "claude-opus-5-5",
+        });
+        assert.deepEqual(disabled, []);
+        assert.strictEqual(snapshotReads, 0);
+
+        // Claude turn 1 loads once; turn 2 hits cache and does not replay sim.jsonl.
+        const claudeFirst = yield* resolveSimThreadInstructions({
           ...base,
           providerInstanceId: "claudeAgent",
           driver: "claudeAgent",
           model: "claude-opus-5-5",
         });
-        assert.deepEqual(claude, []);
-        assert.strictEqual(snapshotReads, 0);
-
-        // Codex turn 1 loads once; turn 2 hits cache and does not replay sim.jsonl.
-        const first = yield* resolveSimThreadInstructions({
-          ...base,
-          providerInstanceId: "codex",
-          driver: "codex",
-          model: "gpt-test",
-        });
-        assert.isAbove(first.length, 0);
+        assert.isAbove(claudeFirst.length, 0);
         assert.strictEqual(snapshotReads, 1);
 
-        const second = yield* resolveSimThreadInstructions({
+        const claudeSecond = yield* resolveSimThreadInstructions({
           ...base,
-          providerInstanceId: "codex",
-          driver: "codex",
-          model: "gpt-test",
+          providerInstanceId: "claudeAgent",
+          driver: "claudeAgent",
+          model: "claude-opus-5-5",
         });
-        assert.strictEqual(second, first);
+        assert.strictEqual(claudeSecond, claudeFirst);
         assert.strictEqual(snapshotReads, 1);
 
         // A new thread with the same rules & SIM head reuses the compiled cross-thread cache.
         const anotherThread = yield* resolveSimThreadInstructions({
           ...base,
           threadId: ThreadId.make("thread-second"),
-          providerInstanceId: "codex",
-          driver: "codex",
-          model: "gpt-test",
+          providerInstanceId: "claudeAgent",
+          driver: "claudeAgent",
+          model: "claude-opus-5-5",
         });
-        assert.strictEqual(anotherThread, first);
+        assert.strictEqual(anotherThread, claudeFirst);
 
         // Worker lanes omit the SIM tool & advisor guide boilerplate.
         const worker = yield* resolveSimThreadInstructions({
