@@ -2647,6 +2647,7 @@ export function makeClaudeQueryOptions(input: {
   readonly appendSystemPromptFileText?: string;
   readonly threadInstructions?: ReadonlyArray<string>;
   readonly slimWorkerInstructions?: boolean;
+  readonly claudeMdExcludes?: ReadonlyArray<string>;
   // Flag settings, because a user's settings.json env beats the process env in Claude Code.
   readonly toolSearchOverride?: "true";
 }): ClaudeAgentSdkQueryOptions {
@@ -2717,26 +2718,49 @@ export function makeClaudeQueryOptions(input: {
           [`ANTHROPIC_DEFAULT_${compiledSelection.pinnedAlias.toUpperCase()}_MODEL`]:
             compiledSelection.pinnedAlias,
         };
+  const mergedClaudeMdExcludes =
+    input.claudeMdExcludes === undefined || input.claudeMdExcludes.length === 0
+      ? undefined
+      : [
+          ...new Set([
+            ...(typeof compactQuerySettings === "object" &&
+            compactQuerySettings !== null &&
+            Array.isArray(compactQuerySettings.claudeMdExcludes)
+              ? compactQuerySettings.claudeMdExcludes
+              : []),
+            ...input.claudeMdExcludes,
+          ]),
+        ];
   // A settings file path cannot take extra keys, so it goes through unchanged.
   const effectiveQuerySettings =
     (input.toolSearchOverride === undefined &&
       aliasOverrideEnv === undefined &&
-      autoCompactWindow === undefined) ||
+      autoCompactWindow === undefined &&
+      mergedClaudeMdExcludes === undefined) ||
     typeof compactQuerySettings === "string"
       ? compactQuerySettings
       : ({
           ...compactQuerySettings,
-          env: {
-            ...compactQuerySettings?.env,
-            ...aliasOverrideEnv,
-            // Claude Code ranks this env var above the autoCompactWindow setting.
-            ...(autoCompactWindow === undefined
-              ? {}
-              : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: autoCompactWindow }),
-            ...(input.toolSearchOverride === undefined
-              ? {}
-              : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
-          },
+          ...(mergedClaudeMdExcludes === undefined
+            ? {}
+            : { claudeMdExcludes: mergedClaudeMdExcludes }),
+          ...(input.toolSearchOverride === undefined &&
+          aliasOverrideEnv === undefined &&
+          autoCompactWindow === undefined
+            ? {}
+            : {
+                env: {
+                  ...compactQuerySettings?.env,
+                  ...aliasOverrideEnv,
+                  // Claude Code ranks this env var above the autoCompactWindow setting.
+                  ...(autoCompactWindow === undefined
+                    ? {}
+                    : { CLAUDE_CODE_AUTO_COMPACT_WINDOW: autoCompactWindow }),
+                  ...(input.toolSearchOverride === undefined
+                    ? {}
+                    : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
+                },
+              }),
         } as ClaudeSdkSettings);
   const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
   const agentFeedback = input.mcpServers === undefined ? "off" : (input.agentFeedback ?? "off");
@@ -14377,7 +14401,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               queryPolicy,
               mcpOverrides,
               turnInput.runtimePolicy.workspace,
-            ) + (turnInput.threadInstructions?.join("\n\n") ?? "");
+            ) +
+            (turnInput.threadInstructions?.join("\n\n") ?? "") +
+            (turnInput.claudeMdExcludes?.join("\u0000") ?? "");
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
           // Continuations keep the live process regardless of selection; one the process can
@@ -14620,6 +14646,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? {}
               : { threadInstructions: turnInput.threadInstructions }),
             ...(turnInput.slimWorkerInstructions === true ? { slimWorkerInstructions: true } : {}),
+            ...(turnInput.claudeMdExcludes === undefined || turnInput.claudeMdExcludes.length === 0
+              ? {}
+              : { claudeMdExcludes: turnInput.claudeMdExcludes }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
           });
           const resolvedTurnCwd = yield* fileSystem

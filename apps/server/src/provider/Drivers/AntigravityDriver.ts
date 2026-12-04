@@ -45,6 +45,7 @@ import {
 } from "../../textGeneration/AntigravityTextGeneration.ts";
 import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
+import { resolveSimInjectionEnabled } from "../../sim/SimInstructions.ts";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
 import {
@@ -373,11 +374,22 @@ export const AntigravityDriver: ProviderDriver<
             }),
         ),
       );
+      const excludeUserRuleFiles = yield* host.settings.get.pipe(
+        Effect.map((current) =>
+          resolveSimInjectionEnabled({
+            settings: current.sim,
+            providerInstanceId: instanceId,
+            driver: DRIVER,
+          }),
+        ),
+        Effect.orElseSucceed(() => false),
+      );
       const profile = yield* prepareAntigravityProfile({
         profileDirectory,
         baseEnv: processEnvironment,
         auth,
         userHome,
+        excludeUserRuleFiles,
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),

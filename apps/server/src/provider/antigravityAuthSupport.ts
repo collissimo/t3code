@@ -300,19 +300,29 @@ class AntigravitySkillLinkError extends Schema.TaggedError<AntigravitySkillLinkE
   }
 }
 
-const antigravityUserConfigFiles = [
-  ["AGENTS.md"],
-  ["GEMINI.md"],
+const antigravityUserRuleFiles = [["AGENTS.md"], ["GEMINI.md"]] as const;
+const antigravityUserRuntimeConfigFiles = [
   ["config", "skills.json"],
   ["config", "mcp_config.json"],
   ["config", "hooks.json"],
 ] as const;
+const antigravityUserConfigFiles = [
+  ...antigravityUserRuleFiles,
+  ...antigravityUserRuntimeConfigFiles,
+] as const;
+
+const isAntigravityUserRuleFile = (segments: ReadonlyArray<string>) =>
+  antigravityUserRuleFiles.some(
+    (rule) =>
+      rule.length === segments.length && rule.every((part, index) => part === segments[index]),
+  );
 
 /** Private GEMINI_HOME isolates credentials; link global skills, rules, hooks and MCP servers from the real ~/.gemini. */
 const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(function* (input: {
   readonly profileDirectory: string;
   readonly userHome: string;
   readonly platform: NodeJS.Platform;
+  readonly excludeUserRuleFiles?: boolean | undefined;
 }): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -320,9 +330,9 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
   const links = antigravityUserSkillDirectories(path, input.profileDirectory);
   const targets = antigravityUserSkillDirectories(path, userGemini);
   const directoryType = input.platform === "win32" ? "junction" : "dir";
-  for (const [link, target, type] of [
-    [links[0], targets[0], directoryType],
-    [links[1], targets[1], directoryType],
+  for (const [link, target, type, excluded] of [
+    [links[0], targets[0], directoryType, false],
+    [links[1], targets[1], directoryType, false],
     // File symlinks need elevation or Developer Mode on Windows, so config files are copied there.
     ...(input.platform === "win32"
       ? []
@@ -332,12 +342,13 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
               path.join(input.profileDirectory, ...segments),
               path.join(userGemini, ...segments),
               "file",
+              input.excludeUserRuleFiles === true && isAntigravityUserRuleFile(segments),
             ] as const,
         )),
   ] as const) {
     yield* Effect.gen(function* () {
-      // The harness creates these folders itself, and mkdir fails on a dangling link.
-      if (!(yield* fs.exists(target))) {
+      // Remove stale symlinks when the source vanished or SIM injects filtered rules instead.
+      if (excluded || !(yield* fs.exists(target))) {
         const linked = yield* fs.readLink(link).pipe(
           Effect.as(true),
           Effect.orElseSucceed(() => false),
@@ -394,6 +405,7 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
   function* (input: {
     readonly profileDirectory: string;
     readonly userHome: string;
+    readonly excludeUserRuleFiles?: boolean | undefined;
   }): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -408,13 +420,14 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
       const key = segments.join("/");
       const link = path.join(input.profileDirectory, ...segments);
       const target = path.join(input.userHome, ".gemini", ...segments);
+      const excluded = input.excludeUserRuleFiles === true && isAntigravityUserRuleFile(segments);
       yield* Effect.gen(function* () {
         const current = yield* readOptional(link);
         if (current !== undefined && current !== "" && current !== copies[key]) {
           delete copies[key];
           return;
         }
-        const source = yield* readOptional(target);
+        const source = excluded ? undefined : yield* readOptional(target);
         if (source === undefined) {
           if (current !== undefined) yield* fs.remove(link);
           delete copies[key];
@@ -450,6 +463,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   readonly platform?: NodeJS.Platform;
   readonly auth?: AntigravityAuthConfig;
   readonly userHome?: string;
+  readonly excludeUserRuleFiles?: boolean | undefined;
 }) {
   const auth = input.auth ?? ANTIGRAVITY_PERSONAL_AUTH;
   const fs = yield* FileSystem.FileSystem;
@@ -566,9 +580,18 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         authSupportError("The Antigravity profile settings could not be written."),
       ),
     );
-  yield* linkAntigravityUserConfig({ profileDirectory: geminiHome, userHome, platform });
+  yield* linkAntigravityUserConfig({
+    profileDirectory: geminiHome,
+    userHome,
+    platform,
+    excludeUserRuleFiles: input.excludeUserRuleFiles,
+  });
   if (platform === "win32") {
-    yield* copyAntigravityUserConfigFiles({ profileDirectory: geminiHome, userHome });
+    yield* copyAntigravityUserConfigFiles({
+      profileDirectory: geminiHome,
+      userHome,
+      excludeUserRuleFiles: input.excludeUserRuleFiles,
+    });
   }
   return profile;
 });

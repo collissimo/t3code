@@ -767,6 +767,60 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
     }),
   );
 
+  it.effect(
+    "omits and cleans up AGENTS.md/GEMINI.md symlinks when excludeUserRuleFiles is true while keeping hooks linked",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+        const userHome = path.join(temporaryDirectory, "home");
+        const profileDirectory = path.join(temporaryDirectory, "profile");
+        const userGemini = path.join(userHome, ".gemini");
+        yield* fs.makeDirectory(path.join(userGemini, "config"), { recursive: true });
+        yield* fs.writeFileString(path.join(userGemini, "AGENTS.md"), "# User rules\n");
+        yield* fs.writeFileString(path.join(userGemini, "GEMINI.md"), "# Gemini rules\n");
+        yield* fs.writeFileString(
+          path.join(userGemini, "config", "hooks.json"),
+          '{"t3-harness-gate":{"enabled":true}}',
+        );
+
+        const profileAgents = path.join(profileDirectory, "AGENTS.md");
+        const profileGemini = path.join(profileDirectory, "GEMINI.md");
+        const profileHooks = path.join(profileDirectory, "config", "hooks.json");
+
+        // First launch without exclusion links AGENTS.md, GEMINI.md, and hooks.json.
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.readLink(profileAgents)).toBe(path.join(userGemini, "AGENTS.md"));
+        expect(yield* fs.readLink(profileGemini)).toBe(path.join(userGemini, "GEMINI.md"));
+        expect(yield* fs.readLink(profileHooks)).toBe(
+          path.join(userGemini, "config", "hooks.json"),
+        );
+
+        // Turning SIM injection on removes stale rule symlinks in the profile without touching ~/.gemini.
+        yield* prepareAntigravityProfile({
+          profileDirectory,
+          userHome,
+          excludeUserRuleFiles: true,
+        });
+        expect(yield* fs.exists(profileAgents)).toBe(false);
+        expect(yield* fs.exists(profileGemini)).toBe(false);
+        expect(yield* fs.exists(path.join(userGemini, "AGENTS.md"))).toBe(true);
+        expect(yield* fs.readLink(profileHooks)).toBe(
+          path.join(userGemini, "config", "hooks.json"),
+        );
+
+        // Turning SIM injection back off restores the rule symlinks.
+        yield* prepareAntigravityProfile({
+          profileDirectory,
+          userHome,
+          excludeUserRuleFiles: false,
+        });
+        expect(yield* fs.readLink(profileAgents)).toBe(path.join(userGemini, "AGENTS.md"));
+        expect(yield* fs.readLink(profileGemini)).toBe(path.join(userGemini, "GEMINI.md"));
+      }),
+  );
+
   it.effect("rewrites the GCP block on every launch and never stores the API key", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

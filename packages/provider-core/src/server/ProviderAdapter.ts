@@ -616,6 +616,8 @@ export interface ProviderAdapterV2TurnInput {
   readonly threadInstructions?: ReadonlyArray<string>;
   /** When true, delegated worker lanes receive slim orchestration instructions instead of top-level boilerplate. */
   readonly slimWorkerInstructions?: boolean;
+  /** Paths excluded from native CLAUDE.md/AGENTS.md loading when T3 injects SIM-filtered rules instead. */
+  readonly claudeMdExcludes?: ReadonlyArray<string>;
 }
 
 export type ProviderAdapterV2ResumeTurnInput = Omit<
