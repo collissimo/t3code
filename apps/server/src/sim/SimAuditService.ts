@@ -20,6 +20,7 @@ import {
   SimServiceError,
   bare,
   classifyHarnessPath,
+  evaluateRemovalProbation,
   harnessTargetCovers,
   clipText,
   localIsoDay,
@@ -33,6 +34,7 @@ import {
   type SimThreadInspectionOptions,
   type SimThreadInspectionResult,
 } from "./SimContracts.ts";
+import { formatHarnessWeightSummaryLine, measureHarnessWeight } from "./SimHarnessWeight.ts";
 import {
   detectShellWriteTargets,
   expandWriteTarget,
@@ -934,7 +936,9 @@ interface ReportInput {
     readonly forkParents: ReadonlyMap<string, string | null>;
   };
   readonly telemetry: ReadonlyArray<SimTelemetryEvent>;
-  readonly advisor: Parameters<typeof SimStore.buildAdvisorEscalation>[1];
+  readonly advisor: Parameters<typeof SimStore.buildAdvisorEscalation>[1] & {
+    readonly ruleFiles?: ReadonlyArray<string> | undefined;
+  };
 }
 
 interface Switch {
@@ -1451,6 +1455,10 @@ function buildReport(input: ReportInput): SimAuditReport {
   const live = SimStore.allAttempts(state).filter((attempt) => attempt.live);
   const open = live.filter((attempt) => attempt.pending.length > 0 || attempt.missed.length > 0);
   const missed = live.filter((attempt) => attempt.missed.length > 0);
+  const probation = evaluateRemovalProbation(state);
+  const openRemovals = probation.filter((item) => item.status === "open");
+  const regressedRemovals = probation.filter((item) => item.status === "regressed");
+  const harnessWeight = measureHarnessWeight(state, paths, input.advisor.ruleFiles);
   const attemptToProblem = new Map<string, string>(
     state.problems.flatMap((problem) =>
       problem.attempts.map((attempt) => [attempt.id, problem.id] as const),
@@ -1538,14 +1546,21 @@ function buildReport(input: ReportInput): SimAuditReport {
   out.push("== 1. SIM Health ==");
   if (input.broken) out.push(`CRITICAL: journal damaged (${input.broken})`);
   out.push(
-    `Live rules: ${live.length} | With open predictions: ${open.length} | Live rules with misses: ${missed.length} | Drift: ${health.drift.length} | Uncovered: ${health.uncovered.length}`,
+    `Live rules: ${live.length} | With open predictions: ${open.length} | Live rules with misses: ${missed.length} | Removals on probation: ${openRemovals.length} open, ${regressedRemovals.length} regressed | Drift: ${health.drift.length} | Uncovered: ${health.uncovered.length}`,
   );
+  out.push(`  ${formatHarnessWeightSummaryLine(harnessWeight)}`);
   for (const item of health.drift) out.push(`  DRIFT ${item.attempt.id}: ${item.reason}`);
   for (const unit of health.uncovered)
     out.push(`  NO RECORD ${unit.file}: ${unit.text ? squashText(unit.text, 80) : "hook"}`);
   for (const attempt of missed) {
     out.push(
       `  MISSED ${attempt.id} (${problemOf(attempt.id)}) ${attempt.files[0] ?? ""}, missed: ${attempt.missed.join(", ")}`,
+    );
+  }
+  for (const item of regressedRemovals) {
+    const results = [...new Set(item.failures.map((obs) => obs.result))].join(", ");
+    out.push(
+      `  REGRESSED REMOVAL ${item.attempt.id} (${item.problemId}, ${item.attempt.round}) ${item.attempt.files[0] ?? ""}, outcomes: ${results}`,
     );
   }
   for (const item of forkSelfGrades) {
@@ -1651,6 +1666,21 @@ function buildReport(input: ReportInput): SimAuditReport {
       `  … ${open.length - openShown.length} more; list them all with audit limit=${Math.min(open.length, SIM_MAX_INSPECT_LINES)}`,
     );
   }
+  const activeRemovals = [...regressedRemovals, ...openRemovals];
+  if (activeRemovals.length > 0) {
+    out.push(
+      `Removals on probation (${openRemovals.length} open, ${regressedRemovals.length} regressed):`,
+    );
+    for (const item of activeRemovals.slice(0, input.options.limit ?? OPEN_PREDICTIONS_SHOWN)) {
+      const detail =
+        item.status === "regressed"
+          ? `REGRESSED (${[...new Set(item.failures.map((obs) => obs.result))].join(", ")})`
+          : `open: ${item.pending.join(", ")}`;
+      out.push(
+        `  ${item.attempt.id} (${item.problemId}, ${item.attempt.round}) ${item.attempt.files[0] ?? ""}, ${detail}`,
+      );
+    }
+  }
   if (advisorEscalation) {
     out.push("");
     out.push("== 8. Advisor Escalation ==");
@@ -1671,6 +1701,8 @@ function buildReport(input: ReportInput): SimAuditReport {
       liveRules: live.length,
       openPredictions: open.length,
       missedLiveRules: missed.length,
+      openRemovals: openRemovals.length,
+      regressedRemovals: regressedRemovals.length,
     },
     signals: {
       verbalCorrections: flagged.reduce((sum, session) => sum + session.flags.length, 0),
