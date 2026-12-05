@@ -18,6 +18,11 @@ export function githubReleaseRepository(configured: string | undefined): string 
     : UPSTREAM_RELEASE_REPOSITORY;
 }
 
+/** Whether `configured` resolves to a fork repository rather than upstream. */
+export function isForkReleaseRepository(configured: string | undefined): boolean {
+  return githubReleaseRepository(configured) !== UPSTREAM_RELEASE_REPOSITORY;
+}
+
 // Server, desktop and web builds bake in the repository they were built in, as the desktop updater
 // does, so a fork build updates from its fork's releases. Unset in tests and mobile.
 declare const __T3CODE_BUILD_RELEASE_REPOSITORY__: string | undefined;
@@ -26,6 +31,7 @@ const CLI_RELEASE_REPOSITORY = githubReleaseRepository(
     ? undefined
     : __T3CODE_BUILD_RELEASE_REPOSITORY__,
 );
+export const IS_FORK_RELEASE_BUILD = isForkReleaseRepository(CLI_RELEASE_REPOSITORY);
 export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases`;
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
 export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
