@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   cliArchiveTarCommand,
   githubReleaseRepository,
+  isForkReleaseRepository,
   newestCliReleaseVersion,
   parseChecksums,
 } from "./cliRelease.ts";
@@ -27,6 +28,9 @@ describe("cliRelease", () => {
     expect(githubReleaseRepository("")).toBe("pingdotgg/t3code");
     expect(githubReleaseRepository(undefined)).toBe("pingdotgg/t3code");
     expect(githubReleaseRepository("fork-owner/../t3code")).toBe("pingdotgg/t3code");
+    expect(isForkReleaseRepository("fork-owner/t3code")).toBe(true);
+    expect(isForkReleaseRepository("pingdotgg/t3code")).toBe(false);
+    expect(isForkReleaseRepository(undefined)).toBe(false);
   });
 
   it("extracts with the System32 bsdtar on Windows and plain tar elsewhere", () => {

@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { type ServerConfig, ServerNpmReleaseError } from "@t3tools/contracts";
-import { cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
+import { IS_FORK_RELEASE_BUILD, cliReleaseChannelOf } from "@t3tools/shared/cliRelease";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -78,7 +78,7 @@ export const npmReleaseAtom = Atom.family((spec: string) =>
 /** The newest stable release, looked up only while this client is off stable and a server that
  * follows stable releases is connected. Null when unknown. */
 const stableServerReleaseAtom = Atom.make((get) => {
-  if (cliReleaseChannelOf(APP_VERSION) === "stable") return null;
+  if (IS_FORK_RELEASE_BUILD || cliReleaseChannelOf(APP_VERSION) === "stable") return null;
   const connected = get(environmentSummaries.connectedEnvironmentIdsAtom);
   if (!connected.some((id) => followsStableReleases(get(serverEnvironment.configValueAtom(id))))) {
     return null;

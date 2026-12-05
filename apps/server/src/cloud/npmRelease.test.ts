@@ -36,6 +36,7 @@ const makeService = Effect.fnUntraced(function* (
   run: ProcessRunner.ProcessRunner["Service"]["run"],
   publicRegistry: HttpClient.HttpClient = noPublicRegistry,
   npmInstalled = true,
+  isForkReleaseBuild = false,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -43,7 +44,7 @@ const makeService = Effect.fnUntraced(function* (
   for (const name of ["npm", "npm.cmd"]) {
     yield* fs.writeFileString(path.join(npmBin, name), "", { mode: 0o755 });
   }
-  return yield* NpmRelease.make().pipe(
+  return yield* NpmRelease.make({ isForkReleaseBuild }).pipe(
     Effect.provideService(ProcessRunner.ProcessRunner, { run }),
     Effect.provideService(HttpClient.HttpClient, publicRegistry),
     Effect.provideService(HostProcess.Environment, {
@@ -185,6 +186,19 @@ it.effect("runs at most two npm lookups at once", () =>
     yield* Deferred.succeed(release, undefined);
     expect(yield* Fiber.join(lookups)).toEqual([null, null, null]);
     expect(peak).toBe(2);
+  }),
+);
+
+it.effect("returns null without querying npm on fork builds", () =>
+  Effect.gen(function* () {
+    const service = yield* makeService(
+      () => Effect.die("fork builds must not query upstream npm"),
+      noPublicRegistry,
+      true,
+      true,
+    );
+    expect(yield* service.get({ spec: "nightly" })).toBeNull();
+    expect(yield* service.get({ spec: "latest" })).toBeNull();
   }),
 );
 
