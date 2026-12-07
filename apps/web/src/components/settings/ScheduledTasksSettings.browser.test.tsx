@@ -90,7 +90,7 @@ function setup() {
   state.secondary = false;
   state.providers = Atom.make<ReadonlyArray<ServerProvider>>([]);
   state.settings = DEFAULT_UNIFIED_SETTINGS;
-  state.upsert.mockReset().mockReturnValue(Effect.succeed({ id: task.id }));
+  state.upsert.mockReset().mockReturnValue(Effect.succeed({ task }));
   permissions.clear();
   taskLists.clear();
   permissions.set(environmentId, Atom.make(true));
