@@ -12662,6 +12662,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           ...(flavor.toolOutlivesPrompt === undefined
             ? {}
             : {
+                holdsTurnForBackgroundWait: true as const,
                 awaitBackgroundTasks: Effect.fn("AcpAdapterV2.awaitBackgroundTasks")(function* ({
                   providerThread,
                   taskIds,
